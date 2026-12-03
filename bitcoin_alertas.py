@@ -737,6 +737,11 @@ def monitor():
 
 def una_vez():
     """Una sola revisión, guardando el estado en ESTADO_ARCHIVO entre corridas."""
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        # Sin Telegram no tiene sentido revisar: así, cuando se configure, el
+        # primer mensaje será el de arranque.
+        log("Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID (Settings > Secrets). No reviso.")
+        return
     est = cargar_estado()
     revisar(est, forzar_indicadores=True)
     guardar_estado(est)
