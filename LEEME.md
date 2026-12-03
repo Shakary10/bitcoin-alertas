@@ -1,0 +1,99 @@
+# Monitor de Bitcoin con alertas por Telegram
+
+Vigila el precio de Bitcoin y te manda por Telegram:
+
+- **Niveles de precio**: cuando baja de `NIVEL_BAJO` o sube de `NIVEL_ALTO`.
+- **Movimientos bruscos**: cambio de ±`UMBRAL_PCT` % en `VENTANA_MIN` minutos.
+- **RSI** (1 hora y diario): entrada en sobrecompra / sobreventa.
+- **MACD diario** (12, 26, 9): cruces alcistas y bajistas del impulso
+  (el de 1 hora es opcional con `MACD_1H_ALERTAS=1`; da muchas señales).
+- **Medias móviles diarias**: cruce dorado / cruce de la muerte (50 vs 200 días)
+  y cuando el precio cierra por encima o por debajo de la media de 200 días.
+- **Resumen diario** a la hora `RESUMEN_HORA` (también te confirma que sigue vivo).
+
+Cada alerta explica qué significa y qué considerar. Son avisos de referencia,
+**no recomendaciones de inversión**.
+
+Solo usa Python 3.9+ y su librería estándar. No hay que instalar nada.
+
+## 1. Crear el bot de Telegram (2 minutos)
+1. En Telegram busca **@BotFather** y escríbele `/newbot`.
+2. Ponle un nombre y un usuario que termine en `bot`.
+3. Te da un **token** (algo como `123456:ABC-DEF...`). Guárdalo.
+4. Busca tu nuevo bot y escríbele "hola".
+5. Para saber tu **chat id**, abre en el navegador
+   `https://api.telegram.org/bot<TU_TOKEN>/getUpdates` y busca `"chat":{"id":...}`,
+   o corre `python3 bitcoin_alertas.py --chat-id` con `TELEGRAM_TOKEN` definido.
+
+## 2. Ponerlo a correr 24/7 en GitHub (gratis, sin servidor)
+El repositorio ya trae `.github/workflows/monitor.yml`, que revisa Bitcoin
+cada 30 minutos en los servidores de GitHub.
+
+1. En el repositorio: **Settings → Secrets and variables → Actions → New repository secret**
+   - `TELEGRAM_TOKEN` = el token del bot
+   - `TELEGRAM_CHAT_ID` = tu chat id
+2. Pestaña **Actions → Monitor de Bitcoin → Run workflow**, elige `prueba`:
+   te debe llegar un mensaje a Telegram.
+3. Listo. A partir de ahí corre solo. La primera revisión te manda un resumen
+   de arranque.
+
+Cosas a saber:
+- GitHub no es exacto con los horarios: una corrida de "cada 30 minutos" puede
+  retrasarse de 5 a 20 minutos en horas pico. No sirve para reaccionar al segundo.
+- Repositorio **privado**: 2,000 minutos gratis al mes; cada revisión gasta 1, y cada
+  30 minutos son ~1,440 al mes. Si lo haces **público** (el token no queda
+  expuesto: vive en los Secrets) los minutos son ilimitados y puedes cambiar
+  el `cron` a `*/5 * * * *` para revisar cada 5 minutos.
+- Si GitHub desactiva el workflow por inactividad (pasa en repos públicos sin
+  cambios en 60 días), te avisa por correo; se reactiva con un clic en Actions.
+- Lo notarás porque dejará de llegar el resumen diario.
+
+### Cambiar los ajustes sin tocar el código
+En **Settings → Secrets and variables → Actions → Variables** crea las que
+quieras cambiar (por ejemplo `NIVEL_BAJO` = `85000`). La siguiente corrida
+ya las usa. `ZONA_HORARIA` por defecto es `America/Mexico_City`; cámbiala si
+estás en otro lugar (por ejemplo `America/Bogota`, `Europe/Madrid`).
+
+| Variable | Defecto | Qué hace |
+|---|---|---|
+| NIVEL_BAJO | 50000 | Alerta si baja de este precio |
+| NIVEL_ALTO | 55000 | Alerta si sube de este precio |
+| UMBRAL_PCT | 3 | % de cambio que dispara alerta |
+| VENTANA_MIN | 60 | Ventana en minutos para ese cambio |
+| ENFRIAMIENTO_MIN | 60 | Espera mínima entre alertas de % |
+| RSI_ALTO | 70 | Por encima = sobrecompra |
+| RSI_BAJO | 30 | Por debajo = sobreventa |
+| MACD_1H_ALERTAS | 0 | 1 = también alertar cruces de MACD en 1 hora |
+| RESUMEN_HORA | 8 | Hora local del resumen diario (-1 lo apaga) |
+| ZONA_HORARIA | UTC (America/Mexico_City en GitHub) | Zona para el resumen diario |
+| INTERVALO_SEG | 60 | Solo modo continuo: cada cuántos segundos revisa |
+| INDICADORES_REVISION_MIN | 5 | Solo modo continuo: cada cuántos minutos recalcula RSI/MACD/medias |
+
+## 3. Alternativa: correrlo en tu propia máquina o un servidor
+Si quieres revisiones cada minuto, déjalo corriendo en una PC siempre
+encendida, una Raspberry Pi o un servidor pequeño (unos 4-5 USD al mes):
+```bash
+export TELEGRAM_TOKEN="tu_token"
+export TELEGRAM_CHAT_ID="tu_chat_id"
+python3 bitcoin_alertas.py --prueba      # debe llegarte un mensaje
+nohup python3 bitcoin_alertas.py > monitor.log 2>&1 &
+```
+(Si usas el modo continuo, desactiva el workflow de GitHub para no recibir
+alertas dobles: Actions → Monitor de Bitcoin → ⋯ → Disable workflow.)
+
+## Comandos útiles
+```bash
+python3 bitcoin_alertas.py --resumen           # todos los indicadores ahora mismo
+python3 bitcoin_alertas.py --resumen --enviar  # ...y mándalos a Telegram
+python3 bitcoin_alertas.py --una-vez           # una revisión y termina (cron)
+```
+
+## Notas
+- Precio: CoinGecko, y si falla Binance (dominio de datos `data-api.binance.vision`,
+  que funciona también desde servidores en EE. UU.) y luego Coinbase.
+- Las alertas de nivel solo suenan una vez por cruce; se rearman cuando el
+  precio se aleja 1 % del nivel. Al arrancar no avisa de lo que ya estaba
+  pasando (por ejemplo, si ya está por encima del nivel alto); eso va en el
+  resumen de arranque.
+- MACD y medias se calculan con velas ya cerradas para no dar señales que se
+  deshacen a los pocos minutos.

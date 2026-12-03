@@ -1,0 +1,67 @@
+name: Monitor de Bitcoin
+
+on:
+  schedule:
+    # Cada 30 minutos (hora UTC). En un repositorio PRIVADO esto cabe en los
+    # 2,000 minutos gratis al mes de GitHub. Si haces el repositorio PÚBLICO
+    # los minutos son ilimitados y puedes cambiarlo a "*/5 * * * *".
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "Qué hacer"
+        type: choice
+        options: [revisar, prueba, resumen]
+        default: revisar
+
+concurrency:
+  group: monitor-bitcoin
+  cancel-in-progress: false
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      ESTADO_ARCHIVO: estado/estado.json
+      # Ajustes: se cambian en Settings > Secrets and variables > Actions > Variables.
+      # Si una variable no existe se usa el valor por defecto del script.
+      NIVEL_BAJO: ${{ vars.NIVEL_BAJO }}
+      NIVEL_ALTO: ${{ vars.NIVEL_ALTO }}
+      UMBRAL_PCT: ${{ vars.UMBRAL_PCT }}
+      VENTANA_MIN: ${{ vars.VENTANA_MIN }}
+      ENFRIAMIENTO_MIN: ${{ vars.ENFRIAMIENTO_MIN }}
+      RSI_ALTO: ${{ vars.RSI_ALTO }}
+      RSI_BAJO: ${{ vars.RSI_BAJO }}
+      MACD_1H_ALERTAS: ${{ vars.MACD_1H_ALERTAS }}
+      RESUMEN_HORA: ${{ vars.RESUMEN_HORA }}
+      ZONA_HORARIA: ${{ vars.ZONA_HORARIA || 'America/Mexico_City' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # El estado (qué alertas ya se mandaron) se guarda en la caché de
+      # Actions entre una corrida y la siguiente.
+      - name: Recuperar estado
+        uses: actions/cache/restore@v5
+        with:
+          path: estado
+          key: estado-${{ github.run_id }}
+          restore-keys: estado-
+
+      - name: Revisar Bitcoin
+        run: |
+          mkdir -p estado
+          case "${{ inputs.modo || 'revisar' }}" in
+            prueba)  python3 bitcoin_alertas.py --prueba ;;
+            resumen) python3 bitcoin_alertas.py --resumen --enviar ;;
+            *)       python3 bitcoin_alertas.py --una-vez ;;
+          esac
+
+      - name: Guardar estado
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: estado
+          key: estado-${{ github.run_id }}-${{ github.run_attempt }}
