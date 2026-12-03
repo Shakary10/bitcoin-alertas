@@ -5,7 +5,8 @@ on:
     # Cada 5 minutos. En un repositorio PÚBLICO los minutos de Actions son
     # ilimitados. Si lo haces PRIVADO, cámbialo a "*/30 * * * *" para caber
     # en los 2,000 minutos gratis al mes.
-    - cron: "*/5 * * * *"
+    # Minutos 3, 8, 13... para evitar la hora en punto, cuando GitHub está saturado.
+    - cron: "3-58/5 * * * *"
   workflow_dispatch:
     inputs:
       modo:
