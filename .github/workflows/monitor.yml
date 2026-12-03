@@ -2,10 +2,10 @@ name: Monitor de Bitcoin
 
 on:
   schedule:
-    # Cada 30 minutos (hora UTC). En un repositorio PRIVADO esto cabe en los
-    # 2,000 minutos gratis al mes de GitHub. Si haces el repositorio PÚBLICO
-    # los minutos son ilimitados y puedes cambiarlo a "*/5 * * * *".
-    - cron: "*/30 * * * *"
+    # Cada 5 minutos. En un repositorio PÚBLICO los minutos de Actions son
+    # ilimitados. Si lo haces PRIVADO, cámbialo a "*/30 * * * *" para caber
+    # en los 2,000 minutos gratis al mes.
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       modo:

@@ -27,7 +27,7 @@ Solo usa Python 3.9+ y su librería estándar. No hay que instalar nada.
 
 ## 2. Ponerlo a correr 24/7 en GitHub (gratis, sin servidor)
 El repositorio ya trae `.github/workflows/monitor.yml`, que revisa Bitcoin
-cada 30 minutos en los servidores de GitHub.
+cada 5 minutos en los servidores de GitHub.
 
 1. En el repositorio: **Settings → Secrets and variables → Actions → New repository secret**
    - `TELEGRAM_TOKEN` = el token del bot
@@ -38,14 +38,14 @@ cada 30 minutos en los servidores de GitHub.
    de arranque.
 
 Cosas a saber:
-- GitHub no es exacto con los horarios: una corrida de "cada 30 minutos" puede
-  retrasarse de 5 a 20 minutos en horas pico. No sirve para reaccionar al segundo.
-- Repositorio **privado**: 2,000 minutos gratis al mes; cada revisión gasta 1, y cada
-  30 minutos son ~1,440 al mes. Si lo haces **público** (el token no queda
-  expuesto: vive en los Secrets) los minutos son ilimitados y puedes cambiar
-  el `cron` a `*/5 * * * *` para revisar cada 5 minutos.
+- GitHub no es exacto con los horarios: una corrida de "cada 5 minutos" a veces
+  se retrasa o se salta en horas pico. No sirve para reaccionar al segundo.
+- El repositorio es **público**, así que los minutos de Actions son ilimitados.
+  El token no queda expuesto: vive en los Secrets, que nadie más puede ver.
+  Si lo haces **privado**, cambia el `cron` a `*/30 * * * *` para no pasarte
+  de los 2,000 minutos gratis al mes.
 - Si GitHub desactiva el workflow por inactividad (pasa en repos públicos sin
-  cambios en 60 días), te avisa por correo; se reactiva con un clic en Actions.
+  commits en 60 días), te avisa por correo; se reactiva con un clic en Actions.
 - Lo notarás porque dejará de llegar el resumen diario.
 
 ### Cambiar los ajustes sin tocar el código
