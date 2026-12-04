@@ -3,10 +3,14 @@
 Monitor de precio de Bitcoin con alertas por Telegram.
 
 Reglas:
-  1. Precio por debajo de NIVEL_BAJO  (por defecto 50,000 USD)
-  2. Precio por encima de NIVEL_ALTO  (por defecto 55,000 USD)
+  1. Precio por debajo del nivel bajo
+  2. Precio por encima del nivel alto
+     Con NIVELES_AUTO=1 (por defecto) los niveles se calculan solos cada día:
+     NIVELES_PCT % (7) abajo y arriba del promedio de cierre de los últimos
+     NIVELES_DIAS días (3). Con NIVELES_AUTO=0 se usan NIVEL_BAJO y NIVEL_ALTO
+     fijos (también son el respaldo si no hay datos de velas).
   3. Cambio de +/- UMBRAL_PCT % dentro de la ventana de VENTANA_MIN minutos
-     (por defecto 3 % en 60 minutos)
+     (por defecto 4 % en 60 minutos)
   4. RSI (Índice de Fuerza Relativa, 14 periodos) en velas de 1 hora y de 1 día.
      Avisa al entrar en sobrecompra (>= 70) o sobreventa (<= 30).
   5. MACD (12, 26, 9) en velas diarias: avisa cuando la línea MACD cruza su
@@ -77,7 +81,11 @@ CHATS_AUTORIZADOS = {c.strip() for c in os.environ.get("CHATS_AUTORIZADOS", "").
 
 NIVEL_BAJO = _env("NIVEL_BAJO", 50000.0)
 NIVEL_ALTO = _env("NIVEL_ALTO", 55000.0)
-UMBRAL_PCT = _env("UMBRAL_PCT", 3.0)
+NIVELES_AUTO = _env("NIVELES_AUTO", 1, int)  # 1 = niveles que se ajustan solos al precio reciente
+NIVELES_PCT = _env("NIVELES_PCT", 7.0)       # distancia de cada nivel al promedio, en %
+NIVELES_DIAS = _env("NIVELES_DIAS", 3, int)  # días del promedio (pocos días = sigue mejor las caídas rápidas)
+NIVELES_FIJOS = (NIVEL_BAJO, NIVEL_ALTO)
+UMBRAL_PCT = _env("UMBRAL_PCT", 4.0)
 VENTANA_MIN = _env("VENTANA_MIN", 60, int)
 INTERVALO_SEG = _env("INTERVALO_SEG", 60, int)
 ENFRIAMIENTO_MIN = _env("ENFRIAMIENTO_MIN", 60, int)  # entre alertas de % seguidas
@@ -548,6 +556,43 @@ def explicar_ma_larga(lado, ind, precio=None):
     return "\n".join(lineas)
 
 
+def actualizar_niveles(est):
+    """Pone NIVEL_BAJO y NIVEL_ALTO. En modo automático los recalcula una vez
+    al día (se guardan en el estado) a partir del promedio de cierres diarios."""
+    global NIVEL_BAJO, NIVEL_ALTO
+    NIVEL_BAJO, NIVEL_ALTO = NIVELES_FIJOS
+    if not NIVELES_AUTO:
+        return
+    hoy = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    guardados = est.get("niveles") or {}
+    if guardados.get("fecha") != hoy or guardados.get("pct") != NIVELES_PCT \
+            or guardados.get("dias") != NIVELES_DIAS:
+        c1d = cierres(velas("1d", NIVELES_DIAS + 1))
+        cerradas = c1d[:-1][-NIVELES_DIAS:] if c1d else []
+        if len(cerradas) >= NIVELES_DIAS:
+            base = sum(cerradas) / len(cerradas)
+            # Redondeado a 100 USD para que se lea fácil.
+            guardados = {"fecha": hoy, "pct": NIVELES_PCT, "dias": NIVELES_DIAS, "base": base,
+                         "bajo": round(base * (1 - NIVELES_PCT / 100), -2),
+                         "alto": round(base * (1 + NIVELES_PCT / 100), -2)}
+            est["niveles"] = guardados
+            log(f"Niveles automáticos: bajo {fmt(guardados['bajo'])}, alto {fmt(guardados['alto'])} "
+                f"(promedio {NIVELES_DIAS} días {fmt(base)})")
+        else:
+            log("Sin velas diarias para los niveles automáticos.")
+    if guardados.get("bajo") and guardados.get("alto"):
+        NIVEL_BAJO, NIVEL_ALTO = guardados["bajo"], guardados["alto"]
+    else:
+        log("Uso los niveles fijos NIVEL_BAJO / NIVEL_ALTO.")
+
+
+def explicar_niveles():
+    if NIVELES_AUTO and (NIVEL_BAJO, NIVEL_ALTO) != NIVELES_FIJOS:
+        return (f"Se ajustan solos cada día: {NIVELES_PCT:g}% abajo y arriba del promedio "
+                f"de los últimos {NIVELES_DIAS} días.")
+    return "Niveles fijos (variables NIVEL_BAJO y NIVEL_ALTO)."
+
+
 def resumen(precio, ind, titulo="Resumen de Bitcoin"):
     lineas = [titulo]
     if precio:
@@ -572,6 +617,7 @@ def resumen(precio, ind, titulo="Resumen de Bitcoin"):
             lado = "por encima" if precio > ind["ma_larga"] else "por debajo"
             lineas.append(f"El precio está {lado} de la media de {MA_LARGA} días.")
     lineas += ["", f"Tus niveles: bajo {fmt(NIVEL_BAJO)}, alto {fmt(NIVEL_ALTO)}. "
+               + explicar_niveles(),
                f"Cambio brusco: {UMBRAL_PCT:g}% en {VENTANA_MIN} min."]
     lineas += ["", explicar_rsi(ind["rsi_1h"], ind["rsi_1d"])]
     return "\n".join(lineas)
@@ -629,6 +675,7 @@ def revisar(est, historial=None, forzar_indicadores=False):
     est["fallos_seguidos"] = 0
     est["aviso_fallos"] = False
     log(f"BTC {fmt(precio)} ({fuente})")
+    actualizar_niveles(est)
 
     historial.append((ahora, precio))
     while historial and ahora - historial[0][0] > VENTANA_MIN * 60:
@@ -658,14 +705,16 @@ def revisar(est, historial=None, forzar_indicadores=False):
     # Regla 1: nivel bajo
     if precio < NIVEL_BAJO and not est["alerta_bajo"]:
         est["alerta_bajo"] = True
-        enviar_telegram(f"BTC bajó de {fmt(NIVEL_BAJO)}. Precio actual: {fmt(precio)}")
+        enviar_telegram(f"BTC bajó de {fmt(NIVEL_BAJO)}. Precio actual: {fmt(precio)}\n"
+                        + explicar_niveles() + "\nEscribe /estado para ver los indicadores.")
     elif precio > NIVEL_BAJO * (1 + HISTERESIS):
         est["alerta_bajo"] = False
 
     # Regla 2: nivel alto
     if precio > NIVEL_ALTO and not est["alerta_alto"]:
         est["alerta_alto"] = True
-        enviar_telegram(f"BTC superó {fmt(NIVEL_ALTO)}. Precio actual: {fmt(precio)}")
+        enviar_telegram(f"BTC superó {fmt(NIVEL_ALTO)}. Precio actual: {fmt(precio)}\n"
+                        + explicar_niveles() + "\nEscribe /estado para ver los indicadores.")
     elif precio < NIVEL_ALTO * (1 - HISTERESIS):
         est["alerta_alto"] = False
 
@@ -920,6 +969,7 @@ def una_vez():
         log("Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID (Settings > Secrets). No reviso.")
         return
     est = cargar_estado()
+    actualizar_niveles(est)
     # Primero los pedidos que llegaron desde la corrida anterior.
     try:
         registrar_comandos(est)
@@ -940,6 +990,7 @@ def una_vez():
 if __name__ == "__main__":
     args = sys.argv[1:]
     if "--resumen" in args or "--rsi" in args:
+        actualizar_niveles(cargar_estado())
         p, _ = precio_actual()
         texto = resumen(p, leer_indicadores())
         print(texto)

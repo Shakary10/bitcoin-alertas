@@ -2,7 +2,9 @@
 
 Vigila el precio de Bitcoin y te manda por Telegram:
 
-- **Niveles de precio**: cuando baja de `NIVEL_BAJO` o sube de `NIVEL_ALTO`.
+- **Niveles de precio**: cuando baja del nivel bajo o sube del nivel alto. Por defecto
+  se ajustan solos cada día: `NIVELES_PCT` % (7) abajo y arriba del promedio de los
+  últimos `NIVELES_DIAS` días (3). Con `NIVELES_AUTO` = `0` se usan `NIVEL_BAJO` y `NIVEL_ALTO` fijos.
 - **Movimientos bruscos**: cambio de ±`UMBRAL_PCT` % en `VENTANA_MIN` minutos.
 - **RSI** (1 hora y diario): entrada en sobrecompra / sobreventa.
 - **MACD diario** (12, 26, 9): cruces alcistas y bajistas del impulso
@@ -83,15 +85,18 @@ diario te siguen llegando solo a ti. Para quitar a alguien, bórralo de la lista
 
 ### Cambiar los ajustes sin tocar el código
 En **Settings → Secrets and variables → Actions → Variables** crea las que
-quieras cambiar (por ejemplo `NIVEL_BAJO` = `85000`). La siguiente corrida
+quieras cambiar (por ejemplo `NIVELES_PCT` = `5`). La siguiente corrida
 ya las usa. `ZONA_HORARIA` por defecto es `America/Mexico_City`; cámbiala si
 estás en otro lugar (por ejemplo `America/Bogota`, `Europe/Madrid`).
 
 | Variable | Defecto | Qué hace |
 |---|---|---|
-| NIVEL_BAJO | 50000 | Alerta si baja de este precio |
-| NIVEL_ALTO | 55000 | Alerta si sube de este precio |
-| UMBRAL_PCT | 3 | % de cambio que dispara alerta |
+| NIVELES_AUTO | 1 | 1 = niveles automáticos; 0 = usar los fijos de abajo |
+| NIVELES_PCT | 7 | Distancia de los niveles automáticos al promedio, en % |
+| NIVELES_DIAS | 3 | Días del promedio para los niveles automáticos |
+| NIVEL_BAJO | 50000 | Nivel bajo fijo (y respaldo si faltan datos) |
+| NIVEL_ALTO | 55000 | Nivel alto fijo (y respaldo si faltan datos) |
+| UMBRAL_PCT | 4 | % de cambio que dispara alerta |
 | VENTANA_MIN | 60 | Ventana en minutos para ese cambio |
 | ENFRIAMIENTO_MIN | 60 | Espera mínima entre alertas de % |
 | RSI_ALTO | 70 | Por encima = sobrecompra |

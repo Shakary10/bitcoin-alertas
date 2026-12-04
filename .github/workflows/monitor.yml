@@ -34,6 +34,9 @@ jobs:
       # Si una variable no existe se usa el valor por defecto del script.
       NIVEL_BAJO: ${{ vars.NIVEL_BAJO }}
       NIVEL_ALTO: ${{ vars.NIVEL_ALTO }}
+      NIVELES_AUTO: ${{ vars.NIVELES_AUTO }}
+      NIVELES_PCT: ${{ vars.NIVELES_PCT }}
+      NIVELES_DIAS: ${{ vars.NIVELES_DIAS }}
       UMBRAL_PCT: ${{ vars.UMBRAL_PCT }}
       VENTANA_MIN: ${{ vars.VENTANA_MIN }}
       ENFRIAMIENTO_MIN: ${{ vars.ENFRIAMIENTO_MIN }}
