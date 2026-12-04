@@ -4,7 +4,8 @@ Vigila el precio de Bitcoin y te manda por Telegram:
 
 - **Niveles de precio**: cuando baja del nivel bajo o sube del nivel alto. Por defecto
   se ajustan solos cada día: `NIVELES_PCT` % (7) abajo y arriba del promedio de los
-  últimos `NIVELES_DIAS` días (3). Con `NIVELES_AUTO` = `0` se usan `NIVEL_BAJO` y `NIVEL_ALTO` fijos.
+  últimos `NIVELES_DIAS` días (3). Si el precio ya los cruzó, se vuelven a centrar
+  en el precio del momento (el siguiente aviso llega si se mueve otro 7 %). Con `NIVELES_AUTO` = `0` se usan `NIVEL_BAJO` y `NIVEL_ALTO` fijos.
 - **Movimientos bruscos**: cambio de ±`UMBRAL_PCT` % en `VENTANA_MIN` minutos.
 - **RSI** (1 hora y diario): entrada en sobrecompra / sobreventa.
 - **MACD diario** (12, 26, 9): cruces alcistas y bajistas del impulso
