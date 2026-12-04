@@ -10,6 +10,7 @@ Vigila el precio de Bitcoin y te manda por Telegram:
 - **Medias móviles diarias**: cruce dorado / cruce de la muerte (50 vs 200 días)
   y cuando el precio cierra por encima o por debajo de la media de 200 días.
 - **Resumen diario** a la hora `RESUMEN_HORA` (también te confirma que sigue vivo).
+- **Respuestas a pedido**: escríbele al bot `/precio` o `/estado` cuando quieras.
 
 Cada alerta explica qué significa y qué considerar. Son avisos de referencia,
 **no recomendaciones de inversión**.
@@ -48,6 +49,23 @@ Cosas a saber:
   commits en 60 días), te avisa por correo; se reactiva con un clic en Actions.
 - Lo notarás porque dejará de llegar el resumen diario.
 
+### Pedirle una actualización al bot
+Escríbele al bot en Telegram (también aparecen en el botón de menú **/**):
+
+| Comando | Qué contesta |
+|---|---|
+| `/precio` | Precio actual, cambio en 1 hora y en 24 horas, y tus niveles |
+| `/estado` | Resumen completo: RSI, MACD, medias móviles y qué considerar |
+| `/ayuda` | La lista de comandos |
+
+También entiende las palabras sin diagonal (`precio`, `estado`, `resumen`).
+Solo contesta a tu chat (`TELEGRAM_CHAT_ID`); si alguien más le escribe, lo ignora.
+
+Cada corrida se queda escuchando unos 3.5 minutos después de revisar, así que
+normalmente contesta en segundos. Si escribes justo entre una corrida y la
+siguiente, puede tardar uno o dos minutos. Si las corridas se detienen (por
+ejemplo, si vence el token de cron-job.org), el bot tampoco contestará.
+
 ### Cambiar los ajustes sin tocar el código
 En **Settings → Secrets and variables → Actions → Variables** crea las que
 quieras cambiar (por ejemplo `NIVEL_BAJO` = `85000`). La siguiente corrida
@@ -66,6 +84,7 @@ estás en otro lugar (por ejemplo `America/Bogota`, `Europe/Madrid`).
 | MACD_1H_ALERTAS | 0 | 1 = también alertar cruces de MACD en 1 hora |
 | RESUMEN_HORA | 8 | Hora local del resumen diario (-1 lo apaga) |
 | ZONA_HORARIA | UTC (America/Mexico_City en GitHub) | Zona para el resumen diario |
+| ESCUCHAR_SEG | 210 (en GitHub) | Segundos que cada corrida se queda contestando comandos (0 = solo al arrancar) |
 | INTERVALO_SEG | 60 | Solo modo continuo: cada cuántos segundos revisa |
 | INDICADORES_REVISION_MIN | 5 | Solo modo continuo: cada cuántos minutos recalcula RSI/MACD/medias |
 

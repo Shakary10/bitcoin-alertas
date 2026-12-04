@@ -16,6 +16,12 @@ Reglas:
   7. Resumen diario a la hora RESUMEN_HORA (sirve también para saber que el
      monitor sigue vivo).
 
+Además contesta a pedido. Escríbele al bot en Telegram:
+  /precio   precio actual y cambio en 1 hora y 24 horas
+  /estado   resumen completo con indicadores y qué considerar
+  /ayuda    lista de comandos
+Solo responde al chat de TELEGRAM_CHAT_ID; los demás se ignoran.
+
 Cada alerta explica qué significa y qué considerar. Son pistas, no
 recomendaciones de inversión.
 
@@ -88,6 +94,11 @@ MA_LARGA = _env("MA_LARGA", 200, int)
 
 RESUMEN_HORA = _env("RESUMEN_HORA", 8, int)  # -1 desactiva el resumen diario
 ZONA_HORARIA = os.environ.get("ZONA_HORARIA", "").strip() or "UTC"
+
+# En modo --una-vez (GitHub Actions), cuántos segundos se queda escuchando
+# comandos de Telegram después de revisar. 0 = solo contesta lo que ya llegó.
+ESCUCHAR_SEG = _env("ESCUCHAR_SEG", 0, int)
+COMANDO_MAX_EDAD_MIN = 60  # no contestar pedidos más viejos que esto
 
 ESTADO_ARCHIVO = os.environ.get("ESTADO_ARCHIVO", "").strip() or "estado.json"
 
@@ -167,6 +178,24 @@ def enviar_telegram(texto):
             log(f"No se pudo enviar a Telegram: {type(e).__name__}")
         time.sleep(3 * (intento + 1))
     return False
+
+
+def telegram_api(metodo, datos=None, timeout=15):
+    """Llama a la API de Telegram y devuelve `result`, o None si falla."""
+    if not TELEGRAM_TOKEN:
+        return None
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{metodo}"
+    try:
+        return http_json(url, datos, timeout=timeout).get("result")
+    except urllib.error.HTTPError as e:
+        try:
+            detalle = json.loads(e.read().decode()).get("description", "")
+        except Exception:  # noqa: BLE001
+            detalle = ""
+        log(f"Telegram {metodo}: HTTP {e.code} {detalle}")
+    except Exception as e:  # noqa: BLE001
+        log(f"Telegram {metodo} falló: {type(e).__name__}")
+    return None
 
 
 def mostrar_chat_id():
@@ -701,6 +730,118 @@ def revisar_indicadores(est, ind, precio):
         est["lado_ma_larga"] = lado
 
 
+# ---------------------------------------------------------------- comandos de Telegram
+COMANDOS = [
+    ("precio", "Precio actual y cambio en 1 h y 24 h"),
+    ("estado", "Resumen completo con indicadores y qué considerar"),
+    ("ayuda", "Lista de comandos"),
+]
+SINONIMOS = {
+    "precio": "precio", "p": "precio", "btc": "precio", "bitcoin": "precio",
+    "estado": "estado", "resumen": "estado", "e": "estado", "señal": "estado",
+    "senal": "estado", "sugerencia": "estado", "indicadores": "estado",
+    "ayuda": "ayuda", "help": "ayuda", "start": "ayuda", "comandos": "ayuda",
+}
+
+
+def interpretar_comando(texto):
+    """'/precio@MiBot' -> 'precio'. Acepta también la palabra sin diagonal."""
+    if not texto:
+        return None
+    palabra = texto.strip().split()[0].lower() if texto.strip() else ""
+    palabra = palabra.lstrip("/").split("@")[0]
+    return SINONIMOS.get(palabra)
+
+
+def texto_precio():
+    precio, fuente = precio_actual()
+    if precio is None:
+        return "No pude obtener el precio ahora mismo. Intenta de nuevo en unos minutos."
+    lineas = [f"Bitcoin: {fmt(precio)} ({fuente})"]
+    v = velas("1h", 25)
+    if v and len(v) >= 2:
+        hace_1h = v[-1][1]   # apertura de la vela en curso
+        hace_24h = v[0][1]   # apertura de hace ~24 velas
+        for etiqueta, ref in (("1 h", hace_1h), ("24 h", hace_24h)):
+            cambio = (precio - ref) / ref * 100
+            lineas.append(f"Cambio {etiqueta}: {cambio:+.1f}% (desde {fmt(ref)})")
+    lineas.append(f"Tus niveles: bajo {fmt(NIVEL_BAJO)}, alto {fmt(NIVEL_ALTO)}")
+    lineas.append(datetime.now(zona_local()).strftime("Hora: %d/%m %H:%M"))
+    lineas += ["", "Para el análisis completo escribe /estado"]
+    return "\n".join(lineas)
+
+
+def texto_estado():
+    precio, _ = precio_actual()
+    return resumen(precio, leer_indicadores(), "Estado de Bitcoin (a pedido)")
+
+
+def texto_ayuda():
+    lineas = ["Comandos del monitor de Bitcoin:"]
+    lineas += [f"/{c} - {d}" for c, d in COMANDOS]
+    lineas += ["", "Además te aviso solo cuando pase algo importante, y te mando "
+               "un resumen cada día."]
+    if ESCUCHAR_SEG <= 0:
+        lineas.append("Puedo tardar unos minutos en contestar.")
+    return "\n".join(lineas)
+
+
+RESPUESTAS = {"precio": texto_precio, "estado": texto_estado, "ayuda": texto_ayuda}
+
+
+def registrar_comandos(est):
+    """Pone el menú de comandos en Telegram (una sola vez)."""
+    if est.get("comandos_registrados"):
+        return
+    lista = [{"command": c, "description": d} for c, d in COMANDOS]
+    if telegram_api("setMyCommands", {"commands": json.dumps(lista)}) is not None:
+        est["comandos_registrados"] = True
+
+
+def atender_comandos(est, espera=0):
+    """Lee los mensajes nuevos del bot (esperando hasta `espera` segundos si no
+    hay ninguno) y contesta los comandos del chat autorizado. Devuelve cuántos
+    contestó."""
+    datos = {"timeout": max(0, int(espera)), "allowed_updates": json.dumps(["message"])}
+    if est.get("telegram_offset"):
+        datos["offset"] = est["telegram_offset"]
+    updates = telegram_api("getUpdates", datos, timeout=max(0, int(espera)) + 15)
+    if not updates:
+        return 0
+    # Telegram da por leídos los mensajes cuando se pide el siguiente offset.
+    est["telegram_offset"] = max(u["update_id"] for u in updates) + 1
+    pedidos = []
+    for u in updates:
+        msg = u.get("message") or {}
+        if str((msg.get("chat") or {}).get("id")) != TELEGRAM_CHAT_ID:
+            continue  # solo el dueño del bot
+        if time.time() - msg.get("date", 0) > COMANDO_MAX_EDAD_MIN * 60:
+            continue  # pedido viejo (p. ej. si el monitor estuvo parado)
+        cmd = interpretar_comando(msg.get("text"))
+        if cmd is None and msg.get("text"):
+            cmd = "ayuda"  # cualquier otro texto: mostrar los comandos
+        if cmd and cmd not in pedidos:
+            pedidos.append(cmd)  # si pidió lo mismo varias veces, una respuesta basta
+    for cmd in pedidos:
+        log(f"Comando de Telegram: /{cmd}")
+        try:
+            enviar_telegram(RESPUESTAS[cmd]())
+        except Exception as e:  # noqa: BLE001
+            log(f"Error al contestar /{cmd}: {e!r}")
+    # Confirmar lo leído aunque la corrida termine aquí.
+    telegram_api("getUpdates", {"offset": est["telegram_offset"], "timeout": 0})
+    return len(pedidos)
+
+
+def escuchar(est, segundos):
+    """Contesta comandos durante `segundos` (long polling: responde al instante)."""
+    fin = time.time() + segundos
+    atender_comandos(est, 0)
+    while (restante := fin - time.time()) > 1:
+        atender_comandos(est, min(50, restante))
+        guardar_estado(est)
+
+
 # ---------------------------------------------------------------- estado en archivo
 def cargar_estado():
     est = estado_inicial()
@@ -730,9 +871,12 @@ def monitor():
         try:
             revisar(est, historial)
             guardar_estado(est)
+            registrar_comandos(est)
+            # En vez de dormir, escucha comandos: así contesta al instante.
+            escuchar(est, INTERVALO_SEG)
         except Exception as e:  # noqa: BLE001  # un error raro no debe tumbar el monitor
             log(f"Error inesperado: {e!r}")
-        time.sleep(INTERVALO_SEG)
+            time.sleep(INTERVALO_SEG)
 
 
 def una_vez():
@@ -743,8 +887,21 @@ def una_vez():
         log("Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID (Settings > Secrets). No reviso.")
         return
     est = cargar_estado()
+    # Primero los pedidos que llegaron desde la corrida anterior.
+    try:
+        registrar_comandos(est)
+        atender_comandos(est)
+    except Exception as e:  # noqa: BLE001
+        log(f"Error con los comandos: {e!r}")
     revisar(est, forzar_indicadores=True)
     guardar_estado(est)
+    if ESCUCHAR_SEG > 0:
+        log(f"Escuchando comandos {ESCUCHAR_SEG} s...")
+        try:
+            escuchar(est, ESCUCHAR_SEG)
+        except Exception as e:  # noqa: BLE001
+            log(f"Error con los comandos: {e!r}")
+        guardar_estado(est)
 
 
 if __name__ == "__main__":
