@@ -20,7 +20,9 @@ Además contesta a pedido. Escríbele al bot en Telegram:
   /precio   precio actual y cambio en 1 hora y 24 horas
   /estado   resumen completo con indicadores y qué considerar
   /ayuda    lista de comandos
-Solo responde al chat de TELEGRAM_CHAT_ID; los demás se ignoran.
+Responde al chat de TELEGRAM_CHAT_ID y a los de CHATS_AUTORIZADOS (ids separados
+por comas, para amigos). Si alguien más le escribe, le dice su chat id y te
+avisa a ti para que decidas si lo agregas.
 
 Cada alerta explica qué significa y qué considerar. Son pistas, no
 recomendaciones de inversión.
@@ -69,6 +71,9 @@ def _env(nombre, defecto, tipo=float):
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+# Otras personas que pueden pedir /precio y /estado (no reciben las alertas).
+CHATS_AUTORIZADOS = {c.strip() for c in os.environ.get("CHATS_AUTORIZADOS", "").replace(";", ",").split(",")
+                     if c.strip()} | ({TELEGRAM_CHAT_ID} if TELEGRAM_CHAT_ID else set())
 
 NIVEL_BAJO = _env("NIVEL_BAJO", 50000.0)
 NIVEL_ALTO = _env("NIVEL_ALTO", 55000.0)
@@ -156,14 +161,15 @@ def precio_actual():
     return None, None
 
 
-def enviar_telegram(texto):
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+def enviar_telegram(texto, chat_id=None):
+    chat_id = chat_id or TELEGRAM_CHAT_ID
+    if not TELEGRAM_TOKEN or not chat_id:
         log("Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID; no se envió el mensaje:\n" + texto)
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     for intento in range(3):
         try:
-            http_json(url, {"chat_id": TELEGRAM_CHAT_ID, "text": texto[:4000]})
+            http_json(url, {"chat_id": chat_id, "text": texto[:4000]})
             return True
         except urllib.error.HTTPError as e:
             # Telegram explica el motivo en el cuerpo (p. ej. "chat not found").
@@ -765,7 +771,7 @@ def texto_precio():
         for etiqueta, ref in (("1 h", hace_1h), ("24 h", hace_24h)):
             cambio = (precio - ref) / ref * 100
             lineas.append(f"Cambio {etiqueta}: {cambio:+.1f}% (desde {fmt(ref)})")
-    lineas.append(f"Tus niveles: bajo {fmt(NIVEL_BAJO)}, alto {fmt(NIVEL_ALTO)}")
+    lineas.append(f"Niveles de alerta: bajo {fmt(NIVEL_BAJO)}, alto {fmt(NIVEL_ALTO)}")
     lineas.append(datetime.now(zona_local()).strftime("Hora: %d/%m %H:%M"))
     lineas += ["", "Para el análisis completo escribe /estado"]
     return "\n".join(lineas)
@@ -810,27 +816,54 @@ def atender_comandos(est, espera=0):
         return 0
     # Telegram da por leídos los mensajes cuando se pide el siguiente offset.
     est["telegram_offset"] = max(u["update_id"] for u in updates) + 1
-    pedidos = []
+    pedidos = []  # (chat_id, comando)
     for u in updates:
         msg = u.get("message") or {}
-        if str((msg.get("chat") or {}).get("id")) != TELEGRAM_CHAT_ID:
-            continue  # solo el dueño del bot
+        chat = msg.get("chat") or {}
+        chat_id = str(chat.get("id"))
         if time.time() - msg.get("date", 0) > COMANDO_MAX_EDAD_MIN * 60:
             continue  # pedido viejo (p. ej. si el monitor estuvo parado)
+        if chat_id not in CHATS_AUTORIZADOS:
+            atender_desconocido(est, chat_id, chat)
+            continue
         cmd = interpretar_comando(msg.get("text"))
         if cmd is None and msg.get("text"):
             cmd = "ayuda"  # cualquier otro texto: mostrar los comandos
-        if cmd and cmd not in pedidos:
-            pedidos.append(cmd)  # si pidió lo mismo varias veces, una respuesta basta
-    for cmd in pedidos:
-        log(f"Comando de Telegram: /{cmd}")
+        if cmd and (chat_id, cmd) not in pedidos:
+            pedidos.append((chat_id, cmd))  # lo mismo varias veces: una respuesta basta
+    cache = {}  # si dos personas piden lo mismo, se calcula una vez
+    for chat_id, cmd in pedidos:
+        log(f"Comando de Telegram: /{cmd}" + ("" if chat_id == TELEGRAM_CHAT_ID else " (amigo)"))
         try:
-            enviar_telegram(RESPUESTAS[cmd]())
+            if cmd not in cache:
+                cache[cmd] = RESPUESTAS[cmd]()
+            enviar_telegram(cache[cmd], chat_id)
         except Exception as e:  # noqa: BLE001
             log(f"Error al contestar /{cmd}: {e!r}")
     # Confirmar lo leído aunque la corrida termine aquí.
     telegram_api("getUpdates", {"offset": est["telegram_offset"], "timeout": 0})
     return len(pedidos)
+
+
+def atender_desconocido(est, chat_id, chat):
+    """Alguien no autorizado le escribió al bot: se le dice su chat id y se
+    avisa al dueño (una sola vez por persona)."""
+    avisados = est.setdefault("desconocidos_avisados", [])
+    if not chat_id or chat_id == "None" or chat_id in avisados:
+        return
+    avisados.append(chat_id)
+    del avisados[:-50]
+    log("Mensaje de un chat no autorizado (ignorado).")
+    nombre = " ".join(filter(None, [chat.get("first_name"), chat.get("last_name")])) or chat.get("title") or ""
+    usuario = f" (@{chat['username']})" if chat.get("username") else ""
+    enviar_telegram("Este bot es privado y por ahora no puede contestarte.\n"
+                    f"Tu chat id es: {chat_id}\n"
+                    "Si conoces al dueño, mándaselo para que te agregue.", chat_id)
+    enviar_telegram(f"{nombre or 'Alguien'}{usuario} le escribió al bot y no está autorizado.\n"
+                    f"Su chat id es: {chat_id}\n\n"
+                    "Si quieres que pueda pedir /precio y /estado, agrega ese número al "
+                    "secreto CHATS_AUTORIZADOS en GitHub (Settings > Secrets and variables > "
+                    "Actions), separado por comas si hay varios.")
 
 
 def escuchar(est, segundos):

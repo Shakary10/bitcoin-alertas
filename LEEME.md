@@ -59,12 +59,27 @@ Escríbele al bot en Telegram (también aparecen en el botón de menú **/**):
 | `/ayuda` | La lista de comandos |
 
 También entiende las palabras sin diagonal (`precio`, `estado`, `resumen`).
-Solo contesta a tu chat (`TELEGRAM_CHAT_ID`); si alguien más le escribe, lo ignora.
 
 Cada corrida se queda escuchando unos 3.5 minutos después de revisar, así que
 normalmente contesta en segundos. Si escribes justo entre una corrida y la
 siguiente, puede tardar uno o dos minutos. Si las corridas se detienen (por
 ejemplo, si vence el token de cron-job.org), el bot tampoco contestará.
+
+### Compartir el bot con amigos
+Por defecto el bot solo te contesta a ti. Para que un amigo también pueda pedir
+`/precio` y `/estado`:
+
+1. Pásale el usuario de tu bot y pídele que le escriba cualquier cosa.
+2. El bot le contesta que es privado, y a ti te llega un mensaje con el
+   **chat id** de tu amigo (un número).
+3. En GitHub: **Settings → Secrets and variables → Actions → New repository secret**,
+   nombre `CHATS_AUTORIZADOS`, valor el número. Si son varios, sepáralos con
+   comas: `123456789,987654321`. Para agregar a otro después, edita el secreto
+   (botón del lápiz) y vuelve a escribir la lista completa.
+4. Desde la siguiente revisión (máximo 5 minutos) tu amigo ya recibe respuestas.
+
+Tus amigos solo reciben lo que piden; las alertas automáticas y el resumen
+diario te siguen llegando solo a ti. Para quitar a alguien, bórralo de la lista.
 
 ### Cambiar los ajustes sin tocar el código
 En **Settings → Secrets and variables → Actions → Variables** crea las que
