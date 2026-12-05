@@ -32,7 +32,7 @@ Además contesta a pedido. Escríbele al bot en Telegram:
   /estado   resumen completo con indicadores y qué considerar
   /ayuda    lista de comandos
 Responde al chat de TELEGRAM_CHAT_ID y a los de CHATS_AUTORIZADOS (ids separados
-por comas, para amigos). Si alguien más le escribe, le dice su chat id y te
+por comas, para amigos), que también reciben las alertas automáticas. Si alguien más le escribe, le dice su chat id y te
 avisa a ti para que decidas si lo agregas.
 
 Cada alerta explica qué significa y qué considerar. Son pistas, no
@@ -83,7 +83,7 @@ def _env(nombre, defecto, tipo=float):
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-# Otras personas que pueden pedir /precio y /estado (no reciben las alertas).
+# Otras personas que reciben las alertas y pueden pedir /precio y /estado.
 CHATS_AUTORIZADOS = {c.strip() for c in os.environ.get("CHATS_AUTORIZADOS", "").replace(";", ",").split(",")
                      if c.strip()} | ({TELEGRAM_CHAT_ID} if TELEGRAM_CHAT_ID else set())
 
@@ -205,6 +205,15 @@ def enviar_telegram(texto, chat_id=None):
             log(f"No se pudo enviar a Telegram: {type(e).__name__}")
         time.sleep(3 * (intento + 1))
     return False
+
+
+def enviar_alerta(texto):
+    """Alertas automáticas y resumen diario: al dueño y a todos los amigos de
+    CHATS_AUTORIZADOS. Devuelve True si al dueño le llegó."""
+    ok = enviar_telegram(texto)
+    for chat_id in sorted(CHATS_AUTORIZADOS - {TELEGRAM_CHAT_ID}):
+        enviar_telegram(texto, chat_id)
+    return ok
 
 
 def telegram_api(metodo, datos=None, timeout=15):
@@ -879,7 +888,7 @@ def revisar_senal(est, sig, precio):
         titulo = (f"Cambio de señal: {NOMBRE_SENAL.get(plan.get('tipo'), 'FIN DEL PLAN')} → "
                   f"{NOMBRE_SENAL[sig['senal']]}"
                   + (f" (confianza {sig['confianza']})" if sig["confianza"] else ""))
-    enviar_telegram(explicar_senal(sig, precio=precio, titulo=titulo))
+    enviar_alerta(explicar_senal(sig, precio=precio, titulo=titulo))
 
 
 def revisar_plan(est, precio):
@@ -909,23 +918,23 @@ def revisar_plan(est, precio):
                      "VENDER se cancela. La bajada perdió fuerza.")
         texto += "\nCon el próximo cierre diario (6 pm) te digo la nueva señal.\n" + AVISO
         plan["tipo"] = "stop"  # el plan terminó: la próxima vela diaria decide de nuevo
-        enviar_telegram(texto)
+        enviar_alerta(texto)
         return
     if pasa(plan["obj1"]) and "obj1" not in avisos:
         avisos.append("obj1")
         if compra:
-            enviar_telegram(f"Bitcoin llegó a {fmt(precio)}: objetivo 1 ({fmt(plan['obj1'])}) de la "
+            enviar_alerta(f"Bitcoin llegó a {fmt(precio)}: objetivo 1 ({fmt(plan['obj1'])}) de la "
                             f"señal de COMPRAR (desde {entrada}).\nQué considerar: tomar parte de la "
                             f"ganancia y subir tu stop loss a {entrada}, así ya no puedes perder en "
                             "esta operación.\n" + AVISO)
         else:
-            enviar_telegram(f"Bitcoin bajó a {fmt(precio)}: primera zona ({fmt(plan['obj1'])}) de la "
+            enviar_alerta(f"Bitcoin bajó a {fmt(precio)}: primera zona ({fmt(plan['obj1'])}) de la "
                             f"señal de VENDER (desde {entrada}).\nSi vendiste, ya protegiste dinero. "
                             "Para volver a comprar, mejor esperar a que la señal cambie.\n" + AVISO)
     if pasa(plan["obj2"]) and "obj2" not in avisos:
         avisos.append("obj2")
         plan["tipo"] = "cumplido"  # la próxima vela diaria arma un plan nuevo
-        enviar_telegram(f"Bitcoin llegó a {fmt(precio)}: objetivo 2 ({fmt(plan['obj2'])}) de la señal "
+        enviar_alerta(f"Bitcoin llegó a {fmt(precio)}: objetivo 2 ({fmt(plan['obj2'])}) de la señal "
                         f"de {NOMBRE_SENAL[tipo]}. El plan se cumplió.\n"
                         + ("Qué considerar: tomar otra parte de la ganancia." if compra else
                            "La caída ya fue grande: suele venir un rebote.")
@@ -1104,13 +1113,13 @@ def revisar(est, historial=None, forzar_indicadores=False):
         # El mensaje de inicio ya es un resumen: no mandar otro hoy.
         if datetime.now(zona_local()).hour >= RESUMEN_HORA:
             est["ultimo_resumen"] = datetime.now(zona_local()).strftime("%Y-%m-%d")
-        enviar_telegram(resumen(precio, ind, f"Monitor de Bitcoin iniciado ({fuente}).", est))
+        enviar_alerta(resumen(precio, ind, f"Monitor de Bitcoin iniciado ({fuente}).", est))
         return
 
     # Regla 1: nivel bajo
     if precio < NIVEL_BAJO and not est["alerta_bajo"]:
         est["alerta_bajo"] = True
-        enviar_telegram(f"BTC bajó de {fmt(NIVEL_BAJO)}. Precio actual: {fmt(precio)}\n"
+        enviar_alerta(f"BTC bajó de {fmt(NIVEL_BAJO)}. Precio actual: {fmt(precio)}\n"
                         + explicar_niveles() + "\nEscribe /estado para ver los indicadores.")
     elif precio > NIVEL_BAJO * (1 + HISTERESIS):
         est["alerta_bajo"] = False
@@ -1118,7 +1127,7 @@ def revisar(est, historial=None, forzar_indicadores=False):
     # Regla 2: nivel alto
     if precio > NIVEL_ALTO and not est["alerta_alto"]:
         est["alerta_alto"] = True
-        enviar_telegram(f"BTC superó {fmt(NIVEL_ALTO)}. Precio actual: {fmt(precio)}\n"
+        enviar_alerta(f"BTC superó {fmt(NIVEL_ALTO)}. Precio actual: {fmt(precio)}\n"
                         + explicar_niveles() + "\nEscribe /estado para ver los indicadores.")
     elif precio < NIVEL_ALTO * (1 - HISTERESIS):
         est["alerta_alto"] = False
@@ -1134,7 +1143,7 @@ def revisar(est, historial=None, forzar_indicadores=False):
             cambio, referencia, minutos = c
             est["ultima_alerta_pct"] = ahora
             direccion = "subió" if cambio > 0 else "bajó"
-            enviar_telegram(f"BTC {direccion} {abs(cambio):.1f}% en ~{minutos} min.\n"
+            enviar_alerta(f"BTC {direccion} {abs(cambio):.1f}% en ~{minutos} min.\n"
                             f"De {fmt(referencia)} a {fmt(precio)}")
 
     # Reglas 4-6: indicadores (cada INDICADORES_REVISION_MIN minutos)
@@ -1154,7 +1163,7 @@ def revisar(est, historial=None, forzar_indicadores=False):
         hoy = local.strftime("%Y-%m-%d")
         if local.hour >= RESUMEN_HORA and est["ultimo_resumen"] != hoy:
             est["ultimo_resumen"] = hoy
-            enviar_telegram(resumen(precio, ind or leer_indicadores(est), "Resumen diario de Bitcoin", est))
+            enviar_alerta(resumen(precio, ind or leer_indicadores(est), "Resumen diario de Bitcoin", est))
 
 
 def revisar_indicadores(est, ind, precio):
@@ -1165,35 +1174,35 @@ def revisar_indicadores(est, ind, precio):
         nueva = zona_rsi(r1h, previa)
         if nueva != previa:
             if nueva == "neutral":
-                enviar_telegram(f"El RSI de 1 hora volvió a zona neutral ({r1h:.0f}). "
+                enviar_alerta(f"El RSI de 1 hora volvió a zona neutral ({r1h:.0f}). "
                                 f"Precio: {fmt(precio)}")
             else:
                 titulo = "SOBRECOMPRA" if nueva == "sobrecompra" else "SOBREVENTA"
-                enviar_telegram(f"Alerta RSI: {titulo}\n\n" + explicar_rsi(r1h, r1d, precio))
+                enviar_alerta(f"Alerta RSI: {titulo}\n\n" + explicar_rsi(r1h, r1d, precio))
         est["zona_rsi_1h"] = nueva
 
     s1d = sentido_macd(ind["macd_1d"])
     if s1d:
         if est["macd_1d"] and s1d != est["macd_1d"]:
-            enviar_telegram(explicar_macd(s1d, "diario", ind, precio))
+            enviar_alerta(explicar_macd(s1d, "diario", ind, precio))
         est["macd_1d"] = s1d
 
     s1h = sentido_macd(ind["macd_1h"])
     if s1h:
         if MACD_1H_ALERTAS and est["macd_1h"] and s1h != est["macd_1h"]:
-            enviar_telegram(explicar_macd(s1h, "1 hora", ind, precio))
+            enviar_alerta(explicar_macd(s1h, "1 hora", ind, precio))
         est["macd_1h"] = s1h
 
     sm = sentido_medias(ind)
     if sm:
         if est["medias"] and sm != est["medias"]:
-            enviar_telegram(explicar_cruce_medias(sm, ind))
+            enviar_alerta(explicar_cruce_medias(sm, ind))
         est["medias"] = sm
 
     lado = lado_ma_larga(ind, est["lado_ma_larga"])
     if lado:
         if est["lado_ma_larga"] and lado != est["lado_ma_larga"]:
-            enviar_telegram(explicar_ma_larga(lado, ind, precio))
+            enviar_alerta(explicar_ma_larga(lado, ind, precio))
         est["lado_ma_larga"] = lado
 
     revisar_senal(est, ind["senal"], precio)
@@ -1342,7 +1351,7 @@ def atender_desconocido(est, chat_id, chat):
                     "Si conoces al dueño, mándaselo para que te agregue.", chat_id)
     enviar_telegram(f"{nombre or 'Alguien'}{usuario} le escribió al bot y no está autorizado.\n"
                     f"Su chat id es: {chat_id}\n\n"
-                    "Si quieres que pueda pedir /precio y /estado, agrega ese número al "
+                    "Si quieres que reciba las alertas y pueda pedir /precio y /estado, agrega ese número al "
                     "secreto CHATS_AUTORIZADOS en GitHub (Settings > Secrets and variables > "
                     "Actions), separado por comas si hay varios.")
 
