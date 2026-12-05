@@ -26,7 +26,7 @@ jobs:
     env:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      # Amigos que pueden pedir /precio y /estado: chat ids separados por comas.
+      # Amigos que reciben las alertas y pueden pedir /precio y /estado: chat ids separados por comas.
       # Es un secreto para que sus ids no aparezcan en los registros públicos.
       CHATS_AUTORIZADOS: ${{ secrets.CHATS_AUTORIZADOS }}
       ESTADO_ARCHIVO: estado/estado.json
