@@ -43,6 +43,10 @@ jobs:
       RSI_ALTO: ${{ vars.RSI_ALTO }}
       RSI_BAJO: ${{ vars.RSI_BAJO }}
       MACD_1H_ALERTAS: ${{ vars.MACD_1H_ALERTAS }}
+      # Señal de trading por tendencia: 0 = no avisar cambios (sigue en /senal).
+      SENAL_ALERTAS: ${{ vars.SENAL_ALERTAS }}
+      SENAL_ADX_MIN: ${{ vars.SENAL_ADX_MIN }}
+      SENAL_STOP_ATR: ${{ vars.SENAL_STOP_ATR }}
       RESUMEN_HORA: ${{ vars.RESUMEN_HORA }}
       ZONA_HORARIA: ${{ vars.ZONA_HORARIA || 'America/Mexico_City' }}
       # Después de revisar, se queda escuchando comandos (/precio, /estado)
