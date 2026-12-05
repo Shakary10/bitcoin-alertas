@@ -25,3 +25,5 @@ b.revisar(est, forzar_indicadores=True); b.guardar_estado(est)  # no debe repeti
 print("\n===== /senal"); print(b.texto_senal())
 print("\n===== /estado"); print(b.texto_estado())
 print("\n===== /ayuda"); print(b.texto_ayuda())
+import json
+print("VELAS_JSON " + json.dumps(b.velas("1d", 1000)))

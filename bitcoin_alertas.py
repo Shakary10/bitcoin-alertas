@@ -489,7 +489,7 @@ def calcular_senal(v, previa=None):
         (1 if pendiente > 1 else -1 if pendiente < -1 else 0,
          f"promedio de 20 días {'subiendo' if pendiente > 1 else 'bajando' if pendiente < -1 else 'plano'} "
          f"({pendiente:+.1f}% en 5 días)"),
-        (est_p, est_txt[0].upper() + est_txt[1:]),
+        (est_p, est_txt),
         (1 if di_mas > di_menos else -1,
          f"{'los compradores' if di_mas > di_menos else 'los vendedores'} dominan los movimientos diarios"),
     ]
