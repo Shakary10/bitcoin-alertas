@@ -12,6 +12,8 @@ Vigila el precio de Bitcoin y te manda por Telegram:
   (el de 1 hora es opcional con `MACD_1H_ALERTAS=1`; da muchas señales).
 - **Medias móviles diarias**: cruce dorado / cruce de la muerte (50 vs 200 días)
   y cuando el precio cierra por encima o por debajo de la media de 200 días.
+- **Señal de trading por tendencia** (`/senal`): COMPRAR, VENDER o ESPERAR, con
+  confianza, stop loss y objetivos. Ver la sección "Señal de trading" más abajo.
 - **Resumen diario** a la hora `RESUMEN_HORA` (también te confirma que sigue vivo).
 - **Respuestas a pedido**: escríbele al bot `/precio` o `/estado` cuando quieras.
 
@@ -58,6 +60,7 @@ Escríbele al bot en Telegram (también aparecen en el botón de menú **/**):
 | Comando | Qué contesta |
 |---|---|
 | `/precio` | Precio actual, cambio en 1 hora y en 24 horas, y tus niveles |
+| `/senal` | Señal de trading: comprar / vender / esperar, por qué, stop loss y objetivos |
 | `/estado` | Resumen completo: RSI, MACD, medias móviles y qué considerar |
 | `/ayuda` | La lista de comandos |
 
@@ -137,3 +140,31 @@ python3 bitcoin_alertas.py --una-vez           # una revisión y termina (cron)
   resumen de arranque.
 - MACD y medias se calculan con velas ya cerradas para no dar señales que se
   deshacen a los pocos minutos.
+
+## Señal de trading (comprar / vender / esperar)
+Pensada para **swing trading**: operaciones que duran de días a semanas. Usa solo
+velas diarias ya cerradas (el día cierra a las 6 pm hora de México), así que la
+señal cambia como mucho una vez al día.
+
+Cómo decide:
+1. **Tendencia**: junta cinco lecturas: precio contra su promedio de 50 días,
+   promedio de 20 contra el de 50, si el de 20 va subiendo o bajando, si los
+   máximos y mínimos del precio van subiendo o bajando, y si dominan los días
+   de compra o de venta. Si 3 o más apuntan al mismo lado, hay tendencia.
+2. **Fuerza** (ADX, de 0 a 100): con menos de `SENAL_ADX_MIN` (20) el mercado
+   va de lado y no sugiere nada.
+3. **Confirmación**: para COMPRAR el impulso (MACD diario) debe ser de subida y
+   el RSI diario no estar en sobrecompra; para VENDER, al revés. Si el RSI dice
+   que cayó demasiado rápido, sugiere ESPERAR en vez de vender en pánico.
+4. Una vez dentro, la señal se mantiene mientras la mayoría de la tendencia
+   siga a favor, para no ir y venir.
+
+Plan de cada señal: stop loss a `SENAL_STOP_ATR` (2.5) veces el movimiento de un
+día normal (ATR), objetivo 1 a la misma distancia y objetivo 2 al doble. Te
+avisa una vez si el precio toca el stop o un objetivo.
+
+Probada con ~2 años de datos de Binance: acierta pocas veces (alrededor de 1 de
+cada 3 compras gana), pero las que ganan son más grandes que las pérdidas, y las
+señales de vender evitaron buena parte de las caídas. Es una ayuda para decidir,
+no una garantía. Con `SENAL_ALERTAS` = `0` deja de avisar los cambios (sigue
+disponible con `/senal` y en `/estado`).

@@ -116,8 +116,7 @@ MA_LARGA = _env("MA_LARGA", 200, int)
 # Señal de compra/venta por tendencia (swing trading, velas diarias).
 SENAL_ALERTAS = _env("SENAL_ALERTAS", 1, int)   # 0 = no avisar cambios de señal (sigue en /senal y /estado)
 SENAL_ADX_MIN = _env("SENAL_ADX_MIN", 20.0)     # fuerza mínima de tendencia para sugerir comprar o vender
-SENAL_STOP_ATR = _env("SENAL_STOP_ATR", 2.0)    # distancia del stop loss, en "días normales" de movimiento (ATR)
-SENAL_PAUSA_H = 20  # horas mínimas entre dos avisos de cambio de señal
+SENAL_STOP_ATR = _env("SENAL_STOP_ATR", 2.5)    # distancia del stop loss, en "días normales" de movimiento (ATR)
 
 RESUMEN_HORA = _env("RESUMEN_HORA", 8, int)  # -1 desactiva el resumen diario
 ZONA_HORARIA = os.environ.get("ZONA_HORARIA", "").strip() or "UTC"
@@ -908,7 +907,7 @@ def revisar_plan(est, precio):
         else:
             texto = (f"Bitcoin subió a {fmt(precio)}, por encima de {fmt(plan['stop'])}: la señal de "
                      "VENDER se cancela. La bajada perdió fuerza.")
-        texto += "\nMañana, con el cierre del día, te digo cuál es la nueva señal.\n" + AVISO
+        texto += "\nCon el próximo cierre diario (6 pm) te digo la nueva señal.\n" + AVISO
         plan["tipo"] = "stop"  # el plan terminó: la próxima vela diaria decide de nuevo
         enviar_telegram(texto)
         return
