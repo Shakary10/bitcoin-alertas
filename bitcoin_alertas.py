@@ -556,9 +556,19 @@ def explicar_ma_larga(lado, ind, precio=None):
     return "\n".join(lineas)
 
 
-def actualizar_niveles(est):
+def _niveles_desde(base, origen):
+    # Redondeado a 100 USD para que se lea fácil.
+    return {"fecha": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "pct": NIVELES_PCT,
+            "dias": NIVELES_DIAS, "base": base, "origen": origen,
+            "bajo": round(base * (1 - NIVELES_PCT / 100), -2),
+            "alto": round(base * (1 + NIVELES_PCT / 100), -2)}
+
+
+def actualizar_niveles(est, precio=None):
     """Pone NIVEL_BAJO y NIVEL_ALTO. En modo automático los recalcula una vez
-    al día (se guardan en el estado) a partir del promedio de cierres diarios."""
+    al día (se guardan en el estado) a partir del promedio de cierres diarios.
+    Si el precio ya está fuera de esos niveles (caída o subida muy rápida, que el
+    promedio todavía no refleja), los centra en el precio actual."""
     global NIVEL_BAJO, NIVEL_ALTO
     NIVEL_BAJO, NIVEL_ALTO = NIVELES_FIJOS
     if not NIVELES_AUTO:
@@ -570,14 +580,14 @@ def actualizar_niveles(est):
         c1d = cierres(velas("1d", NIVELES_DIAS + 1))
         cerradas = c1d[:-1][-NIVELES_DIAS:] if c1d else []
         if len(cerradas) >= NIVELES_DIAS:
-            base = sum(cerradas) / len(cerradas)
-            # Redondeado a 100 USD para que se lea fácil.
-            guardados = {"fecha": hoy, "pct": NIVELES_PCT, "dias": NIVELES_DIAS, "base": base,
-                         "bajo": round(base * (1 - NIVELES_PCT / 100), -2),
-                         "alto": round(base * (1 + NIVELES_PCT / 100), -2)}
+            guardados = _niveles_desde(sum(cerradas) / len(cerradas), "promedio")
+            if precio is None:
+                precio, _ = precio_actual()
+            if precio and not guardados["bajo"] < precio < guardados["alto"]:
+                guardados = _niveles_desde(precio, "precio")
             est["niveles"] = guardados
             log(f"Niveles automáticos: bajo {fmt(guardados['bajo'])}, alto {fmt(guardados['alto'])} "
-                f"(promedio {NIVELES_DIAS} días {fmt(base)})")
+                f"(base {fmt(guardados['base'])}, {guardados['origen']})")
         else:
             log("Sin velas diarias para los niveles automáticos.")
     if guardados.get("bajo") and guardados.get("alto"):
@@ -586,10 +596,22 @@ def actualizar_niveles(est):
         log("Uso los niveles fijos NIVEL_BAJO / NIVEL_ALTO.")
 
 
+def recentrar_niveles(est, precio):
+    """Tras cruzar un nivel automático, lo vuelve a poner a NIVELES_PCT % del
+    precio actual: así el siguiente aviso llega si se mueve otro tanto."""
+    global NIVEL_BAJO, NIVEL_ALTO
+    if not NIVELES_AUTO or not (est.get("niveles") or {}).get("bajo"):
+        return
+    est["niveles"] = _niveles_desde(precio, "precio")
+    NIVEL_BAJO, NIVEL_ALTO = est["niveles"]["bajo"], est["niveles"]["alto"]
+    est["alerta_bajo"] = est["alerta_alto"] = False
+    log(f"Niveles recentrados: bajo {fmt(NIVEL_BAJO)}, alto {fmt(NIVEL_ALTO)}")
+
+
 def explicar_niveles():
     if NIVELES_AUTO and (NIVEL_BAJO, NIVEL_ALTO) != NIVELES_FIJOS:
-        return (f"Se ajustan solos cada día: {NIVELES_PCT:g}% abajo y arriba del promedio "
-                f"de los últimos {NIVELES_DIAS} días.")
+        return (f"Se ajustan solos: {NIVELES_PCT:g}% abajo y arriba del promedio de los últimos "
+                f"{NIVELES_DIAS} días, o del precio del momento si se movió más que eso.")
     return "Niveles fijos (variables NIVEL_BAJO y NIVEL_ALTO)."
 
 
@@ -675,7 +697,7 @@ def revisar(est, historial=None, forzar_indicadores=False):
     est["fallos_seguidos"] = 0
     est["aviso_fallos"] = False
     log(f"BTC {fmt(precio)} ({fuente})")
-    actualizar_niveles(est)
+    actualizar_niveles(est, precio)
 
     historial.append((ahora, precio))
     while historial and ahora - historial[0][0] > VENTANA_MIN * 60:
@@ -717,6 +739,10 @@ def revisar(est, historial=None, forzar_indicadores=False):
                         + explicar_niveles() + "\nEscribe /estado para ver los indicadores.")
     elif precio < NIVEL_ALTO * (1 - HISTERESIS):
         est["alerta_alto"] = False
+
+    # Niveles automáticos: si el precio ya los cruzó, se mueven con él.
+    if not NIVEL_BAJO < precio < NIVEL_ALTO:
+        recentrar_niveles(est, precio)
 
     # Regla 3: cambio porcentual en la ventana
     if ahora - est["ultima_alerta_pct"] >= ENFRIAMIENTO_MIN * 60:
