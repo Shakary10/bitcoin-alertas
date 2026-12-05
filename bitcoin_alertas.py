@@ -17,11 +17,18 @@ Reglas:
      línea de señal (cambio de impulso alcista/bajista). Opcional también en 1 hora.
   6. Medias móviles diarias (50 y 200 días): avisa del "cruce dorado" / "cruce
      de la muerte" y cuando el precio cruza la media de 200 días.
-  7. Resumen diario a la hora RESUMEN_HORA (sirve también para saber que el
+  7. Señal de trading por tendencia (swing: días a semanas), con velas diarias
+     cerradas: lee la tendencia (promedios de 20 y 50 días, su pendiente, si los
+     máximos y mínimos van subiendo o bajando, y su fuerza con el ADX) y la
+     combina con el MACD y el RSI en COMPRAR / VENDER / ESPERAR, con confianza,
+     stop loss y objetivos (según el ATR). Avisa cuando cambia (máximo una vez al
+     día) y cuando el precio toca el stop o un objetivo. SENAL_ALERTAS=0 la calla.
+  8. Resumen diario a la hora RESUMEN_HORA (sirve también para saber que el
      monitor sigue vivo).
 
 Además contesta a pedido. Escríbele al bot en Telegram:
   /precio   precio actual y cambio en 1 hora y 24 horas
+  /senal    señal de trading con su plan (stop loss y objetivos)
   /estado   resumen completo con indicadores y qué considerar
   /ayuda    lista de comandos
 Responde al chat de TELEGRAM_CHAT_ID y a los de CHATS_AUTORIZADOS (ids separados
@@ -39,6 +46,7 @@ Uso:
   export TELEGRAM_CHAT_ID="123456789"
   python3 bitcoin_alertas.py --prueba       # manda un mensaje de prueba
   python3 bitcoin_alertas.py --resumen      # muestra todos los indicadores ahora mismo
+  python3 bitcoin_alertas.py --senal        # muestra la señal de trading (comprar / vender / esperar)
   python3 bitcoin_alertas.py --resumen --enviar   # ...y los manda por Telegram
   python3 bitcoin_alertas.py --una-vez      # una sola revisión (para cron / GitHub Actions)
   python3 bitcoin_alertas.py                # monitor continuo (PC, Raspberry Pi o servidor)
@@ -104,6 +112,12 @@ MACD_1H_ALERTAS = _env("MACD_1H_ALERTAS", 0, int)  # 1 = también alertar cruces
 
 MA_CORTA = _env("MA_CORTA", 50, int)
 MA_LARGA = _env("MA_LARGA", 200, int)
+
+# Señal de compra/venta por tendencia (swing trading, velas diarias).
+SENAL_ALERTAS = _env("SENAL_ALERTAS", 1, int)   # 0 = no avisar cambios de señal (sigue en /senal y /estado)
+SENAL_ADX_MIN = _env("SENAL_ADX_MIN", 20.0)     # fuerza mínima de tendencia para sugerir comprar o vender
+SENAL_STOP_ATR = _env("SENAL_STOP_ATR", 2.0)    # distancia del stop loss, en "días normales" de movimiento (ATR)
+SENAL_PAUSA_H = 20  # horas mínimas entre dos avisos de cambio de señal
 
 RESUMEN_HORA = _env("RESUMEN_HORA", 8, int)  # -1 desactiva el resumen diario
 ZONA_HORARIA = os.environ.get("ZONA_HORARIA", "").strip() or "UTC"
@@ -234,19 +248,19 @@ def fmt(p):
 
 # ---------------------------------------------------------------- velas
 def velas(intervalo, cantidad=300):
-    """Velas de BTC/USD como lista de (inicio_ts, apertura, cierre), de la más
-    vieja a la más nueva. La última es la vela en curso (aún no cerrada).
+    """Velas de BTC/USD como lista de (inicio_ts, apertura, cierre, máximo, mínimo),
+    de la más vieja a la más nueva. La última es la vela en curso (aún no cerrada).
     intervalo: '1m', '1h' o '1d'. Prueba Binance y luego Coinbase."""
     try:
         datos = http_json(f"{BINANCE_KLINES}?symbol=BTCUSDT&interval={intervalo}&limit={cantidad}")
-        return [(int(v[0]) // 1000, float(v[1]), float(v[4])) for v in datos]
+        return [(int(v[0]) // 1000, float(v[1]), float(v[4]), float(v[2]), float(v[3])) for v in datos]
     except Exception as e:  # noqa: BLE001
         log(f"Velas {intervalo} de Binance fallaron: {e}")
     try:
         datos = http_json(f"{COINBASE_VELAS}?granularity={SEGUNDOS[intervalo]}")
         # Coinbase: [inicio, mínimo, máximo, apertura, cierre, volumen], de la más nueva a la más vieja
         datos.sort(key=lambda v: v[0])
-        return [(int(v[0]), float(v[3]), float(v[4])) for v in datos][-cantidad:]
+        return [(int(v[0]), float(v[3]), float(v[4]), float(v[2]), float(v[1])) for v in datos][-cantidad:]
     except Exception as e:  # noqa: BLE001
         log(f"Velas {intervalo} de Coinbase fallaron: {e}")
     return None
@@ -318,8 +332,10 @@ def zona_rsi(r, zona_previa="neutral"):
     return "neutral"
 
 
-def leer_indicadores():
-    """Descarga velas 1h y 1d y calcula todo. Cada valor puede ser None."""
+def leer_indicadores(est=None):
+    """Descarga velas 1h y 1d y calcula todo. Cada valor puede ser None.
+    `est` (el estado guardado) dice cuál es la señal vigente."""
+    previa = ((est if est is not None else cargar_estado()).get("senal") or {}).get("tipo")
     v1h, v1d = velas("1h"), velas("1d")
     c1h, c1d = cierres(v1h), cierres(v1d)
     # Para cruces (MACD y medias) se usan solo velas cerradas: la vela en curso
@@ -336,6 +352,7 @@ def leer_indicadores():
         "ma_corta": sma(c1d_cerr, MA_CORTA),
         "ma_larga": sma(c1d_cerr, MA_LARGA),
         "cierre_1d": c1d_cerr[-1] if c1d_cerr else None,
+        "senal": calcular_senal(v1d[:-1], previa) if v1d else None,
     }
 
 
@@ -362,6 +379,181 @@ def lado_ma_larga(ind, previo=None):
     if previo == "abajo" and cierre < ma * (1 + HISTERESIS):
         return "abajo"
     return "arriba" if cierre > ma else "abajo"
+
+
+# ---------------------------------------------------------------- tendencia y señal
+# Señal para swing trading (operaciones de días a semanas) con velas diarias
+# cerradas: solo cambia una vez al día como máximo, así no hay avisos de más.
+def calcular_atr_adx(v, n=14):
+    """ATR (cuánto se mueve el precio en un día normal) y ADX (fuerza de la
+    tendencia, de Wilder), con +DI / -DI. Devuelve (atr, adx, +di, -di) o None."""
+    if not v or len(v) < 2 * n + 1:
+        return None
+    tr, mas, menos = [], [], []
+    for previa, vela in zip(v, v[1:]):
+        alto, bajo, cierre_previo = vela[3], vela[4], previa[2]
+        tr.append(max(alto - bajo, abs(alto - cierre_previo), abs(bajo - cierre_previo)))
+        sube, baja = alto - previa[3], previa[4] - bajo
+        mas.append(sube if sube > baja and sube > 0 else 0.0)
+        menos.append(baja if baja > sube and baja > 0 else 0.0)
+    s_tr, s_mas, s_menos = sum(tr[:n]), sum(mas[:n]), sum(menos[:n])
+
+    def direccionales():
+        di_mas = 100 * s_mas / s_tr if s_tr else 0.0
+        di_menos = 100 * s_menos / s_tr if s_tr else 0.0
+        dx = 100 * abs(di_mas - di_menos) / (di_mas + di_menos) if di_mas + di_menos else 0.0
+        return di_mas, di_menos, dx
+
+    di_mas, di_menos, dx = direccionales()
+    dxs = [dx]
+    for i in range(n, len(tr)):
+        s_tr += tr[i] - s_tr / n
+        s_mas += mas[i] - s_mas / n
+        s_menos += menos[i] - s_menos / n
+        di_mas, di_menos, dx = direccionales()
+        dxs.append(dx)
+    adx = sum(dxs[:n]) / n
+    for dx in dxs[n:]:
+        adx = (adx * (n - 1) + dx) / n
+    return s_tr / n, adx, di_mas, di_menos
+
+
+def puntos_de_giro(v, k=3, dias=120):
+    """Máximos y mínimos de giro (swing): una vela cuyo máximo (o mínimo) es el
+    más alto (o bajo) de las k velas a cada lado. Devuelve (máximos, mínimos)."""
+    v = v[-dias:]
+    altos, bajos = [], []
+    for i in range(k, len(v) - k):
+        ventana = v[i - k:i + k + 1]
+        if v[i][3] == max(x[3] for x in ventana):
+            altos.append(v[i][3])
+        if v[i][4] == min(x[4] for x in ventana):
+            bajos.append(v[i][4])
+    return altos, bajos
+
+
+def estructura_precio(v):
+    """+1 si los máximos y mínimos van subiendo (o el cierre rompió el último
+    máximo), -1 si van bajando (o rompió el último mínimo), 0 si es mixto."""
+    altos, bajos = puntos_de_giro(v)
+    if not altos or not bajos:
+        return 0, "sin suficientes giros para leer la estructura"
+    cierre = v[-1][2]
+    if cierre < bajos[-1]:
+        return -1, f"el precio rompió el último piso ({fmt(bajos[-1])})"
+    if cierre > altos[-1]:
+        return 1, f"el precio rompió el último techo ({fmt(altos[-1])})"
+    if len(altos) < 2 or len(bajos) < 2:
+        return 0, "sin suficientes giros para leer la estructura"
+    techos = "más altos" if altos[-1] > altos[-2] else "más bajos"
+    pisos = "más altos" if bajos[-1] > bajos[-2] else "más bajos"
+    if techos == pisos == "más altos":
+        return 1, "cada subida llega más arriba y cada bajada se queda más arriba"
+    if techos == pisos == "más bajos":
+        return -1, "cada subida se queda más abajo y cada bajada llega más abajo"
+    return 0, f"techos {techos} pero pisos {pisos}: estructura mixta"
+
+
+def _redondo(x):
+    return round(x, -2)
+
+
+def calcular_senal(v, previa=None):
+    """Lee la tendencia con velas diarias CERRADAS y la combina con el impulso
+    (MACD) y el RSI en una señal: 'comprar', 'vender' o 'esperar'.
+    `previa` es la señal vigente: para ENTRAR se pide que todo coincida, pero
+    para SEGUIR basta con que la mayoría de la tendencia siga a favor. Así la
+    señal no va y viene con cada pequeño cambio del MACD o del RSI.
+    Devuelve un diccionario, o None si faltan datos."""
+    if not v or len(v) < 60:
+        return None
+    c = [x[2] for x in v]
+    cierre = c[-1]
+    e20, e50 = ema(c, 20), ema(c, 50)
+    aa = calcular_atr_adx(v)
+    macd = calcular_macd(c)
+    rsi = calcular_rsi(c, RSI_PERIODO)
+    if not e20 or not e50 or aa is None or len(macd) < 2 or rsi is None:
+        return None
+    atr, adx, di_mas, di_menos = aa
+    pendiente = (e20[-1] - e20[-6]) / e20[-6] * 100  # cambio de la media de 20 en 5 días
+    est_p, est_txt = estructura_precio(v)
+    ma200 = sma(c, MA_LARGA)
+
+    # Cinco lecturas de la tendencia: +1 subida, -1 bajada, 0 neutra.
+    votos = [
+        (1 if cierre > e50[-1] else -1,
+         f"precio {'arriba' if cierre > e50[-1] else 'abajo'} de su promedio de 50 días ({fmt(e50[-1])})"),
+        (1 if e20[-1] > e50[-1] else -1,
+         f"promedio de 20 días {'arriba' if e20[-1] > e50[-1] else 'abajo'} del de 50"),
+        (1 if pendiente > 1 else -1 if pendiente < -1 else 0,
+         f"promedio de 20 días {'subiendo' if pendiente > 1 else 'bajando' if pendiente < -1 else 'plano'} "
+         f"({pendiente:+.1f}% en 5 días)"),
+        (est_p, est_txt[0].upper() + est_txt[1:]),
+        (1 if di_mas > di_menos else -1,
+         f"{'los compradores' if di_mas > di_menos else 'los vendedores'} dominan los movimientos diarios"),
+    ]
+    puntos = sum(p for p, _ in votos)
+    tendencia = "alcista" if puntos >= 3 else "bajista" if puntos <= -3 else "lateral"
+    fuerza = "fuerte" if adx >= 30 else "clara" if adx >= SENAL_ADX_MIN else "débil"
+    hist, hist_previo = macd[-1][2], macd[-2][2]
+    impulso = "alcista" if hist > 0 else "bajista"
+
+    senal, motivo = "esperar", ""
+    if previa == "comprar" and puntos >= 1:
+        senal = "comprar"
+    elif previa == "vender" and puntos <= -1:
+        senal = "vender"
+    elif tendencia == "alcista" and adx >= SENAL_ADX_MIN:
+        if rsi >= RSI_ALTO:
+            motivo = (f"la tendencia es de subida, pero el RSI diario ({rsi:.0f}) dice que subió "
+                      "demasiado rápido. Mejor esperar un retroceso para comprar más barato.")
+        elif hist <= 0:
+            motivo = ("la tendencia es de subida, pero el impulso (MACD) todavía es de bajada. "
+                      "Falta que el impulso vuelva a ser de subida para confirmar.")
+        else:
+            senal = "comprar"
+    elif tendencia == "bajista" and adx >= SENAL_ADX_MIN:
+        if rsi <= RSI_BAJO:
+            motivo = (f"la tendencia es de bajada, pero el RSI diario ({rsi:.0f}) dice que cayó "
+                      "demasiado rápido. Vender ahora sería vender en pánico, en lo más bajo; y "
+                      "tampoco es momento de comprar. Suele venir un rebote: mejor esperarlo.")
+        elif hist >= 0:
+            motivo = ("la tendencia es de bajada, pero el impulso (MACD) ya es de subida. "
+                      "Puede ser un rebote o el inicio de un cambio: falta confirmación.")
+        else:
+            senal = "vender"
+    elif tendencia == "lateral":
+        motivo = ("no hay una tendencia clara: el precio va de lado o las lecturas se "
+                  "contradicen. En estos momentos las señales fallan más.")
+    else:
+        motivo = (f"la tendencia apunta a {'subida' if tendencia == 'alcista' else 'bajada'}, "
+                  f"pero todavía es débil (fuerza {adx:.0f}, hace falta {SENAL_ADX_MIN:g}).")
+
+    confianza = None
+    if senal != "esperar":
+        s = 1 if senal == "comprar" else -1
+        a_favor = sum([
+            abs(puntos) == 5,                                  # todas las lecturas de acuerdo
+            adx >= 25,                                         # tendencia con fuerza
+            (hist - hist_previo) * s > 0,                      # impulso creciendo a favor
+            ma200 is not None and (cierre - ma200) * s > 0,    # del lado correcto de la media de 200
+            (40 <= rsi <= 65) if s > 0 else (35 <= rsi <= 60),  # RSI con espacio para moverse
+        ])
+        confianza = "alta" if a_favor >= 4 else "media" if a_favor >= 2 else "baja"
+
+    distancia = SENAL_STOP_ATR * atr
+    s = -1 if senal == "vender" else 1
+    return {
+        "senal": senal, "confianza": confianza, "motivo": motivo,
+        "tendencia": tendencia, "puntos": puntos, "fuerza": fuerza, "adx": adx,
+        "impulso": impulso, "rsi": rsi, "atr": atr, "cierre": cierre, "ma200": ma200,
+        "votos": votos, "fecha": datetime.fromtimestamp(v[-1][0], timezone.utc).strftime("%Y-%m-%d"),
+        # Comprar: stop abajo, objetivos arriba. Vender: al revés.
+        "stop": _redondo(cierre - s * distancia),
+        "obj1": _redondo(cierre + s * distancia),
+        "obj2": _redondo(cierre + s * 2 * distancia),
+    }
 
 
 # ---------------------------------------------------------------- explicaciones
@@ -556,6 +748,191 @@ def explicar_ma_larga(lado, ind, precio=None):
     return "\n".join(lineas)
 
 
+NOMBRE_SENAL = {"comprar": "COMPRAR", "vender": "VENDER", "esperar": "ESPERAR"}
+
+
+def _pct(nivel, base):
+    return f"{(nivel - base) / base * 100:+.1f}%"
+
+
+def _flecha(p):
+    return "↑" if p > 0 else "↓" if p < 0 else "→"
+
+
+def plan_vigente(est, sig=None):
+    """El plan guardado (niveles fijados el día que empezó la señal), si sigue
+    siendo la misma señal."""
+    plan = (est or {}).get("senal")
+    if plan and (sig is None or plan.get("tipo") == sig["senal"]):
+        return plan
+    return None
+
+
+def explicar_senal(sig, plan=None, precio=None, titulo=None):
+    """Mensaje completo de la señal: qué sugiere, por qué y qué considerar."""
+    nombre = NOMBRE_SENAL[sig["senal"]]
+    if titulo is None:
+        titulo = f"Señal de trading: {nombre}"
+        if sig["confianza"]:
+            titulo += f" (confianza {sig['confianza']})"
+    plan = plan or {"precio": sig["cierre"], "stop": sig["stop"], "obj1": sig["obj1"],
+                    "obj2": sig["obj2"], "desde": sig["fecha"]}
+    base = plan["precio"]
+    lineas = [titulo, "Pensada para operaciones de días a semanas, con velas diarias."]
+    if precio:
+        lineas.append(f"Precio: {fmt(precio)}")
+    if sig["senal"] != "esperar" and plan.get("desde") and plan["desde"] != sig["fecha"]:
+        lineas.append(f"Vigente desde el {plan['desde'][8:10]}/{plan['desde'][5:7]} a {fmt(base)}.")
+    lineas += [
+        "",
+        f"Tendencia: {sig['tendencia']}, fuerza {sig['adx']:.0f} ({sig['fuerza']}). "
+        f"La fuerza va de 0 a 100: menos de {SENAL_ADX_MIN:g} es un mercado sin dirección.",
+        "Lo que veo:",
+    ]
+    lineas += [f"{_flecha(p)} {texto}" for p, texto in sig["votos"]]
+    lineas.append(f"{_flecha(1 if sig['impulso'] == 'alcista' else -1)} impulso (MACD) de "
+                  f"{'subida' if sig['impulso'] == 'alcista' else 'bajada'}")
+    lineas.append(f"RSI diario: {sig['rsi']:.0f}")
+    lineas.append("")
+
+    if sig["senal"] == "comprar":
+        lineas += [
+            "Qué considerar si quieres comprar:",
+            "- Comprar por partes (2 o 3 compras), no todo de una vez.",
+            f"- Stop loss: {fmt(plan['stop'])} ({_pct(plan['stop'], base)}). Si baja hasta ahí, "
+            "la idea falló: vender para cortar la pérdida pequeña antes de que crezca.",
+            f"- Objetivo 1: {fmt(plan['obj1'])} ({_pct(plan['obj1'], base)}). Tomar parte de la "
+            "ganancia y subir el stop a tu precio de compra.",
+            f"- Objetivo 2: {fmt(plan['obj2'])} ({_pct(plan['obj2'], base)}).",
+            "- Regla de oro: que una operación que sale mal no te cueste más del 1 o 2% de "
+            "todo tu dinero.",
+        ]
+    elif sig["senal"] == "vender":
+        lineas += [
+            "Qué considerar:",
+            "- Si tienes Bitcoin: pensar en vender una parte (o todo) para proteger tu dinero.",
+            "- Si no tienes: no es momento de comprar.",
+            f"- La señal se cancela si sube a {fmt(plan['stop'])} ({_pct(plan['stop'], base)}): "
+            "la bajada habría perdido fuerza.",
+            f"- Zonas a vigilar si cae: {fmt(plan['obj1'])} ({_pct(plan['obj1'], base)}) y "
+            f"{fmt(plan['obj2'])} ({_pct(plan['obj2'], base)}). Para volver a comprar, mejor "
+            "esperar a que la señal cambie.",
+        ]
+    else:
+        lineas += [
+            "Por qué esperar: " + sig["motivo"],
+            "Qué considerar:",
+            "- No hacer nada también es una decisión: ahora no hay ventaja clara.",
+            "- Si ya tienes una operación abierta, respeta tu stop loss.",
+            "- Te aviso cuando la señal cambie a comprar o vender.",
+        ]
+    lineas += ["", "La señal usa el cierre de cada día (6 pm hora de México), así que cambia "
+               "como mucho una vez al día.", AVISO]
+    return "\n".join(lineas)
+
+
+def linea_senal(sig, est=None):
+    """Bloque corto de la señal para /estado y el resumen diario."""
+    if sig is None:
+        return ["Señal de trading: sin datos suficientes ahora mismo."]
+    plan = plan_vigente(est, sig)
+    titulo = f"Señal de trading (días a semanas): {NOMBRE_SENAL[sig['senal']]}"
+    if sig["confianza"]:
+        titulo += f", confianza {sig['confianza']}"
+    lineas = [titulo, f"Tendencia {sig['tendencia']}, fuerza {sig['adx']:.0f} ({sig['fuerza']})."]
+    terminado = (est or {}).get("senal") or {}
+    if terminado.get("tipo") in ("stop", "cumplido"):
+        lineas.append("El plan anterior ya terminó ("
+                      + ("tocó el stop" if terminado["tipo"] == "stop" else "llegó al objetivo 2")
+                      + "). Con el próximo cierre diario armo uno nuevo.")
+    elif sig["senal"] != "esperar":
+        p = plan or {"precio": sig["cierre"], "stop": sig["stop"], "obj1": sig["obj1"],
+                     "obj2": sig["obj2"]}
+        etiqueta = "Stop loss" if sig["senal"] == "comprar" else "Se cancela arriba de"
+        lineas.append(f"{etiqueta} {fmt(p['stop'])} | objetivos {fmt(p['obj1'])} y {fmt(p['obj2'])}")
+    else:
+        lineas.append("Por qué: " + sig["motivo"])
+    lineas.append("Detalle y plan: /senal")
+    return lineas
+
+
+def revisar_senal(est, sig, precio):
+    """Avisa cuando cambia la señal. Solo puede cambiar con una vela diaria
+    nueva, así que manda como mucho un aviso de señal al día."""
+    if sig is None:
+        return
+    plan = est.get("senal")
+    if plan and plan.get("tipo") == sig["senal"]:
+        return
+    if plan and plan.get("fecha") == sig["fecha"]:
+        return  # ya se decidió con esta vela (evita ir y venir entre fuentes de datos)
+    primera = plan is None
+    est["senal"] = {"tipo": sig["senal"], "fecha": sig["fecha"], "desde": sig["fecha"],
+                    "precio": sig["cierre"], "stop": sig["stop"], "obj1": sig["obj1"],
+                    "obj2": sig["obj2"], "avisos": []}
+    log(f"Señal: {sig['senal']} (tendencia {sig['tendencia']}, fuerza {sig['adx']:.0f})")
+    if not SENAL_ALERTAS:
+        return
+    if primera:
+        titulo = (f"Nuevo: señal de trading por tendencia. Hoy dice: {NOMBRE_SENAL[sig['senal']]}"
+                  + (f" (confianza {sig['confianza']})" if sig["confianza"] else ""))
+    else:
+        titulo = (f"Cambio de señal: {NOMBRE_SENAL.get(plan.get('tipo'), 'FIN DEL PLAN')} → "
+                  f"{NOMBRE_SENAL[sig['senal']]}"
+                  + (f" (confianza {sig['confianza']})" if sig["confianza"] else ""))
+    enviar_telegram(explicar_senal(sig, precio=precio, titulo=titulo))
+
+
+def revisar_plan(est, precio):
+    """Con el precio de cada revisión: avisa (una vez) si se toca el stop loss
+    o un objetivo de la señal vigente."""
+    plan = est.get("senal") or {}
+    tipo = plan.get("tipo")
+    if tipo not in ("comprar", "vender") or not precio:
+        return
+    avisos = plan.setdefault("avisos", [])
+    compra = tipo == "comprar"
+
+    def toca(nivel):
+        return precio <= nivel if compra else precio >= nivel
+
+    def pasa(nivel):  # en la dirección de los objetivos
+        return precio >= nivel if compra else precio <= nivel
+
+    entrada = fmt(plan["precio"])
+    if toca(plan["stop"]):
+        if compra:
+            texto = (f"Bitcoin bajó a {fmt(precio)} y tocó el stop loss de la señal de COMPRAR "
+                     f"({fmt(plan['stop'])}).\nLa idea de subida falló. El plan era vender ahí para "
+                     "que la pérdida no crezca.")
+        else:
+            texto = (f"Bitcoin subió a {fmt(precio)}, por encima de {fmt(plan['stop'])}: la señal de "
+                     "VENDER se cancela. La bajada perdió fuerza.")
+        texto += "\nMañana, con el cierre del día, te digo cuál es la nueva señal.\n" + AVISO
+        plan["tipo"] = "stop"  # el plan terminó: la próxima vela diaria decide de nuevo
+        enviar_telegram(texto)
+        return
+    if pasa(plan["obj1"]) and "obj1" not in avisos:
+        avisos.append("obj1")
+        if compra:
+            enviar_telegram(f"Bitcoin llegó a {fmt(precio)}: objetivo 1 ({fmt(plan['obj1'])}) de la "
+                            f"señal de COMPRAR (desde {entrada}).\nQué considerar: tomar parte de la "
+                            f"ganancia y subir tu stop loss a {entrada}, así ya no puedes perder en "
+                            "esta operación.\n" + AVISO)
+        else:
+            enviar_telegram(f"Bitcoin bajó a {fmt(precio)}: primera zona ({fmt(plan['obj1'])}) de la "
+                            f"señal de VENDER (desde {entrada}).\nSi vendiste, ya protegiste dinero. "
+                            "Para volver a comprar, mejor esperar a que la señal cambie.\n" + AVISO)
+    if pasa(plan["obj2"]) and "obj2" not in avisos:
+        avisos.append("obj2")
+        plan["tipo"] = "cumplido"  # la próxima vela diaria arma un plan nuevo
+        enviar_telegram(f"Bitcoin llegó a {fmt(precio)}: objetivo 2 ({fmt(plan['obj2'])}) de la señal "
+                        f"de {NOMBRE_SENAL[tipo]}. El plan se cumplió.\n"
+                        + ("Qué considerar: tomar otra parte de la ganancia." if compra else
+                           "La caída ya fue grande: suele venir un rebote.")
+                        + "\nCon el cierre del día te digo la nueva señal.\n" + AVISO)
+
+
 def _niveles_desde(base, origen):
     # Redondeado a 100 USD para que se lea fácil.
     return {"fecha": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "pct": NIVELES_PCT,
@@ -615,10 +992,11 @@ def explicar_niveles():
     return "Niveles fijos (variables NIVEL_BAJO y NIVEL_ALTO)."
 
 
-def resumen(precio, ind, titulo="Resumen de Bitcoin"):
+def resumen(precio, ind, titulo="Resumen de Bitcoin", est=None):
     lineas = [titulo]
     if precio:
         lineas.append(f"Precio: {fmt(precio)}")
+    lineas += [""] + linea_senal(ind["senal"], est if est is not None else cargar_estado()) + ["", "Indicadores:"]
     if ind["rsi_1h"] is not None or ind["rsi_1d"] is not None:
         partes = []
         if ind["rsi_1h"] is not None:
@@ -661,6 +1039,7 @@ def estado_inicial():
         "medias": None,
         "lado_ma_larga": None,
         "ultimo_resumen": "",
+        "senal": None,
     }
 
 
@@ -670,7 +1049,7 @@ def cambio_en_ventana(precio, historial):
     si no hay, el historial propio."""
     v = velas("1m", min(VENTANA_MIN + 1, 1000))
     if v and len(v) >= 2:
-        inicio, referencia, _ = v[0]
+        inicio, referencia = v[0][0], v[0][1]
         minutos = int((time.time() - inicio) / 60)
     elif len(historial) >= 2:
         inicio, referencia = historial[0]
@@ -709,19 +1088,24 @@ def revisar(est, historial=None, forzar_indicadores=False):
     if not est["iniciado"]:
         est["alerta_bajo"] = precio < NIVEL_BAJO
         est["alerta_alto"] = precio > NIVEL_ALTO
-        ind = leer_indicadores()
+        ind = leer_indicadores(est)
         if ind["rsi_1h"] is not None:
             est["zona_rsi_1h"] = zona_rsi(ind["rsi_1h"])
         est["macd_1h"] = sentido_macd(ind["macd_1h"])
         est["macd_1d"] = sentido_macd(ind["macd_1d"])
         est["medias"] = sentido_medias(ind)
         est["lado_ma_larga"] = lado_ma_larga(ind)
+        if ind["senal"]:
+            sig = ind["senal"]
+            est["senal"] = {"tipo": sig["senal"], "fecha": sig["fecha"], "desde": sig["fecha"],
+                            "precio": sig["cierre"], "stop": sig["stop"], "obj1": sig["obj1"],
+                            "obj2": sig["obj2"], "avisos": []}
         est["ultima_revision_ind"] = ahora
         est["iniciado"] = True
         # El mensaje de inicio ya es un resumen: no mandar otro hoy.
         if datetime.now(zona_local()).hour >= RESUMEN_HORA:
             est["ultimo_resumen"] = datetime.now(zona_local()).strftime("%Y-%m-%d")
-        enviar_telegram(resumen(precio, ind, f"Monitor de Bitcoin iniciado ({fuente})."))
+        enviar_telegram(resumen(precio, ind, f"Monitor de Bitcoin iniciado ({fuente}).", est))
         return
 
     # Regla 1: nivel bajo
@@ -757,10 +1141,13 @@ def revisar(est, historial=None, forzar_indicadores=False):
     # Reglas 4-6: indicadores (cada INDICADORES_REVISION_MIN minutos)
     if forzar_indicadores or ahora - est["ultima_revision_ind"] >= INDICADORES_REVISION_MIN * 60:
         est["ultima_revision_ind"] = ahora
-        ind = leer_indicadores()
+        ind = leer_indicadores(est)
         revisar_indicadores(est, ind, precio)
     else:
         ind = None
+
+    # Stop loss y objetivos de la señal vigente, con el precio de ahora.
+    revisar_plan(est, precio)
 
     # Regla 7: resumen diario
     if RESUMEN_HORA >= 0:
@@ -768,7 +1155,7 @@ def revisar(est, historial=None, forzar_indicadores=False):
         hoy = local.strftime("%Y-%m-%d")
         if local.hour >= RESUMEN_HORA and est["ultimo_resumen"] != hoy:
             est["ultimo_resumen"] = hoy
-            enviar_telegram(resumen(precio, ind or leer_indicadores(), "Resumen diario de Bitcoin"))
+            enviar_telegram(resumen(precio, ind or leer_indicadores(est), "Resumen diario de Bitcoin", est))
 
 
 def revisar_indicadores(est, ind, precio):
@@ -810,17 +1197,21 @@ def revisar_indicadores(est, ind, precio):
             enviar_telegram(explicar_ma_larga(lado, ind, precio))
         est["lado_ma_larga"] = lado
 
+    revisar_senal(est, ind["senal"], precio)
+
 
 # ---------------------------------------------------------------- comandos de Telegram
 COMANDOS = [
     ("precio", "Precio actual y cambio en 1 h y 24 h"),
+    ("senal", "Señal de compra/venta por tendencia, con stop loss y objetivos"),
     ("estado", "Resumen completo con indicadores y qué considerar"),
     ("ayuda", "Lista de comandos"),
 ]
 SINONIMOS = {
     "precio": "precio", "p": "precio", "btc": "precio", "bitcoin": "precio",
-    "estado": "estado", "resumen": "estado", "e": "estado", "señal": "estado",
-    "senal": "estado", "sugerencia": "estado", "indicadores": "estado",
+    "estado": "estado", "resumen": "estado", "e": "estado", "indicadores": "estado",
+    "senal": "senal", "señal": "senal", "s": "senal", "sugerencia": "senal", "tendencia": "senal",
+    "trading": "senal", "comprar": "senal", "vender": "senal",
     "ayuda": "ayuda", "help": "ayuda", "start": "ayuda", "comandos": "ayuda",
 }
 
@@ -854,7 +1245,22 @@ def texto_precio():
 
 def texto_estado():
     precio, _ = precio_actual()
-    return resumen(precio, leer_indicadores(), "Estado de Bitcoin (a pedido)")
+    return resumen(precio, leer_indicadores(), "Estado de Bitcoin (a pedido)", cargar_estado())
+
+
+def texto_senal():
+    precio, _ = precio_actual()
+    ind = leer_indicadores()
+    if ind["senal"] is None:
+        return "No pude calcular la señal ahora mismo (faltan velas diarias). Intenta en unos minutos."
+    est = cargar_estado()
+    lineas = [explicar_senal(ind["senal"], plan_vigente(est, ind["senal"]), precio)]
+    terminado = (est.get("senal") or {}).get("tipo")
+    if terminado in ("stop", "cumplido"):
+        lineas.insert(0, "Ojo: el plan de esta señal ya terminó hoy ("
+                      + ("tocó el stop" if terminado == "stop" else "llegó al objetivo 2")
+                      + "). Con el próximo cierre diario armo uno nuevo.\n")
+    return "\n".join(lineas)
 
 
 def texto_ayuda():
@@ -867,16 +1273,17 @@ def texto_ayuda():
     return "\n".join(lineas)
 
 
-RESPUESTAS = {"precio": texto_precio, "estado": texto_estado, "ayuda": texto_ayuda}
+RESPUESTAS = {"precio": texto_precio, "senal": texto_senal, "estado": texto_estado, "ayuda": texto_ayuda}
 
 
 def registrar_comandos(est):
     """Pone el menú de comandos en Telegram (una sola vez)."""
-    if est.get("comandos_registrados"):
+    version = ",".join(c for c, _ in COMANDOS)  # se vuelve a registrar si cambia la lista
+    if est.get("comandos_registrados") == version:
         return
     lista = [{"command": c, "description": d} for c, d in COMANDOS]
     if telegram_api("setMyCommands", {"commands": json.dumps(lista)}) is not None:
-        est["comandos_registrados"] = True
+        est["comandos_registrados"] = version
 
 
 def atender_comandos(est, espera=0):
@@ -1022,6 +1429,8 @@ if __name__ == "__main__":
         print(texto)
         if "--enviar" in args:
             enviar_telegram(texto)
+    elif "--senal" in args:
+        print(texto_senal())
     elif "--chat-id" in args:
         mostrar_chat_id()
     elif "--prueba" in args:

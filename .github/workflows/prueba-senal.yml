@@ -1,0 +1,14 @@
+name: Prueba temporal de la señal
+on:
+  push:
+    branches: [claude/project-thread-byag8h]
+    paths: [prueba_temporal/**, bitcoin_alertas.py, .github/workflows/prueba-senal.yml]
+jobs:
+  probar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 prueba_temporal/real.py
+        env:
+          ZONA_HORARIA: America/Mexico_City
