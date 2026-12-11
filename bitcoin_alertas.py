@@ -30,7 +30,11 @@ Además contesta a pedido. Escríbele al bot en Telegram:
   /precio   precio actual y cambio en 1 hora y 24 horas
   /senal    señal de trading con su plan (stop loss y objetivos)
   /estado   resumen completo con indicadores y qué considerar
+  /presupuesto  cuánto tiene cada quien para invertir (p. ej. /presupuesto 2000)
+  /riesgo   % del presupuesto que arriesga por operación (RIESGO_PCT, 1 por defecto)
   /ayuda    lista de comandos
+Con el presupuesto, cada señal le dice a esa persona (solo a ella) cuánto comprar,
+cuánto ganaría en los objetivos y cuánto perdería en el stop. Se guarda cifrado.
 Responde al chat de TELEGRAM_CHAT_ID y a los de CHATS_AUTORIZADOS (ids separados
 por comas, para amigos), que también reciben las alertas automáticas. Si alguien más le escribe, le dice su chat id y te
 avisa a ti para que decidas si lo agregas.
@@ -52,8 +56,13 @@ Uso:
   python3 bitcoin_alertas.py                # monitor continuo (PC, Raspberry Pi o servidor)
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import sys
 import time
 import urllib.error
@@ -117,6 +126,11 @@ MA_LARGA = _env("MA_LARGA", 200, int)
 SENAL_ALERTAS = _env("SENAL_ALERTAS", 1, int)   # 0 = no avisar cambios de señal (sigue en /senal y /estado)
 SENAL_ADX_MIN = _env("SENAL_ADX_MIN", 20.0)     # fuerza mínima de tendencia para sugerir comprar o vender
 SENAL_STOP_ATR = _env("SENAL_STOP_ATR", 2.5)    # distancia del stop loss, en "días normales" de movimiento (ATR)
+
+# Presupuesto de cada usuario (/presupuesto): % de su dinero que arriesga por operación.
+RIESGO_PCT = _env("RIESGO_PCT", 1.0)
+POSICION_MAX_PCT = _env("POSICION_MAX_PCT", 50.0)  # nunca más de este % del presupuesto en una operación
+PRESUPUESTO_MIN = 10  # dólares; menos que esto seguramente es un error al escribir
 
 RESUMEN_HORA = _env("RESUMEN_HORA", 8, int)  # -1 desactiva el resumen diario
 ZONA_HORARIA = os.environ.get("ZONA_HORARIA", "").strip() or "UTC"
@@ -207,12 +221,20 @@ def enviar_telegram(texto, chat_id=None):
     return False
 
 
-def enviar_alerta(texto):
+def enviar_alerta(texto, est=None, contexto=None):
     """Alertas automáticas y resumen diario: al dueño y a todos los amigos de
-    CHATS_AUTORIZADOS. Devuelve True si al dueño le llegó."""
-    ok = enviar_telegram(texto)
+    CHATS_AUTORIZADOS. Con `contexto` (señal, stop u objetivo) a cada quien se
+    le agrega su parte personal según SU presupuesto: nadie ve el de otro.
+    Devuelve True si al dueño le llegó."""
+    perfiles = leer_perfiles(est) if contexto and est is not None else {}
+
+    def con_extra(chat_id):
+        extra = bloque_personal(perfiles.get(chat_id), contexto) if contexto else []
+        return texto + ("\n\n" + "\n".join(extra) if extra else "")
+
+    ok = enviar_telegram(con_extra(TELEGRAM_CHAT_ID), TELEGRAM_CHAT_ID or None)
     for chat_id in sorted(CHATS_AUTORIZADOS - {TELEGRAM_CHAT_ID}):
-        enviar_telegram(texto, chat_id)
+        enviar_telegram(con_extra(chat_id), chat_id)
     return ok
 
 
@@ -888,7 +910,8 @@ def revisar_senal(est, sig, precio):
         titulo = (f"Cambio de señal: {NOMBRE_SENAL.get(plan.get('tipo'), 'FIN DEL PLAN')} → "
                   f"{NOMBRE_SENAL[sig['senal']]}"
                   + (f" (confianza {sig['confianza']})" if sig["confianza"] else ""))
-    enviar_alerta(explicar_senal(sig, precio=precio, titulo=titulo))
+    enviar_alerta(explicar_senal(sig, precio=precio, titulo=titulo), est,
+                  {"tipo": "senal", "sig": sig, "plan": None, "precio": precio})
 
 
 def revisar_plan(est, precio):
@@ -918,7 +941,7 @@ def revisar_plan(est, precio):
                      "VENDER se cancela. La bajada perdió fuerza.")
         texto += "\nCon el próximo cierre diario (6 pm) te digo la nueva señal.\n" + AVISO
         plan["tipo"] = "stop"  # el plan terminó: la próxima vela diaria decide de nuevo
-        enviar_alerta(texto)
+        enviar_alerta(texto, est, {"tipo": "stop", "plan": dict(plan, tipo=tipo), "precio": precio})
         return
     if pasa(plan["obj1"]) and "obj1" not in avisos:
         avisos.append("obj1")
@@ -926,7 +949,8 @@ def revisar_plan(est, precio):
             enviar_alerta(f"Bitcoin llegó a {fmt(precio)}: objetivo 1 ({fmt(plan['obj1'])}) de la "
                             f"señal de COMPRAR (desde {entrada}).\nQué considerar: tomar parte de la "
                             f"ganancia y subir tu stop loss a {entrada}, así ya no puedes perder en "
-                            "esta operación.\n" + AVISO)
+                            "esta operación.\n" + AVISO, est,
+                          {"tipo": "obj1", "plan": plan, "precio": precio})
         else:
             enviar_alerta(f"Bitcoin bajó a {fmt(precio)}: primera zona ({fmt(plan['obj1'])}) de la "
                             f"señal de VENDER (desde {entrada}).\nSi vendiste, ya protegiste dinero. "
@@ -938,7 +962,8 @@ def revisar_plan(est, precio):
                         f"de {NOMBRE_SENAL[tipo]}. El plan se cumplió.\n"
                         + ("Qué considerar: tomar otra parte de la ganancia." if compra else
                            "La caída ya fue grande: suele venir un rebote.")
-                        + "\nCon el cierre del día te digo la nueva señal.\n" + AVISO)
+                        + "\nCon el cierre del día te digo la nueva señal.\n" + AVISO, est,
+                        {"tipo": "obj2", "plan": dict(plan, tipo=tipo), "precio": precio})
 
 
 def _niveles_desde(base, origen):
@@ -1113,7 +1138,8 @@ def revisar(est, historial=None, forzar_indicadores=False):
         # El mensaje de inicio ya es un resumen: no mandar otro hoy.
         if datetime.now(zona_local()).hour >= RESUMEN_HORA:
             est["ultimo_resumen"] = datetime.now(zona_local()).strftime("%Y-%m-%d")
-        enviar_alerta(resumen(precio, ind, f"Monitor de Bitcoin iniciado ({fuente}).", est))
+        enviar_alerta(resumen(precio, ind, f"Monitor de Bitcoin iniciado ({fuente}).", est), est,
+                      contexto_resumen(est, ind, precio))
         return
 
     # Regla 1: nivel bajo
@@ -1163,7 +1189,9 @@ def revisar(est, historial=None, forzar_indicadores=False):
         hoy = local.strftime("%Y-%m-%d")
         if local.hour >= RESUMEN_HORA and est["ultimo_resumen"] != hoy:
             est["ultimo_resumen"] = hoy
-            enviar_alerta(resumen(precio, ind or leer_indicadores(est), "Resumen diario de Bitcoin", est))
+            ind = ind or leer_indicadores(est)
+            enviar_alerta(resumen(precio, ind, "Resumen diario de Bitcoin", est), est,
+                          contexto_resumen(est, ind, precio))
 
 
 def revisar_indicadores(est, ind, precio):
@@ -1208,11 +1236,322 @@ def revisar_indicadores(est, ind, precio):
     revisar_senal(est, ind["senal"], precio)
 
 
+# ---------------------------------------------------------------- presupuesto de cada usuario
+# Cada persona le dice al bot cuánto tiene para invertir (/presupuesto). Con eso
+# las señales le dicen cuánto comprar, cuánto ganaría en los objetivos y cuánto
+# perdería si toca el stop. El presupuesto es personal: solo se le muestra a esa
+# persona, nunca sale en los registros de GitHub (que son públicos) y se guarda
+# cifrado con una clave derivada de TELEGRAM_TOKEN, que es secreto.
+def _clave(uso):
+    return hmac.new(TELEGRAM_TOKEN.encode(), b"bitcoin-alertas:" + uso, hashlib.sha256).digest()
+
+
+def _flujo(clave, nonce, n):
+    bloques = []
+    for i in range((n + 31) // 32):
+        bloques.append(hmac.new(clave, nonce + i.to_bytes(4, "big"), hashlib.sha256).digest())
+    return b"".join(bloques)[:n]
+
+
+def cifrar(obj):
+    datos = json.dumps(obj, separators=(",", ":")).encode()
+    nonce = secrets.token_bytes(16)
+    oculto = bytes(a ^ b for a, b in zip(datos, _flujo(_clave(b"cifrar"), nonce, len(datos))))
+    firma = hmac.new(_clave(b"firmar"), nonce + oculto, hashlib.sha256).digest()[:16]
+    return base64.b64encode(nonce + firma + oculto).decode()
+
+
+def descifrar(texto):
+    try:
+        crudo = base64.b64decode(texto)
+        nonce, firma, oculto = crudo[:16], crudo[16:32], crudo[32:]
+        esperada = hmac.new(_clave(b"firmar"), nonce + oculto, hashlib.sha256).digest()[:16]
+        if not hmac.compare_digest(firma, esperada):
+            return None  # otra clave (p. ej. cambió el token del bot)
+        return json.loads(bytes(a ^ b for a, b in zip(oculto, _flujo(_clave(b"cifrar"), nonce, len(oculto)))))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def leer_perfiles(est):
+    """{chat_id: {"monto": dólares, "riesgo": %, "preguntado": bool}}"""
+    texto = (est or {}).get("perfiles_cifrado")
+    return (descifrar(texto) or {}) if texto else {}
+
+
+def guardar_perfiles(est, perfiles):
+    est["perfiles_cifrado"] = cifrar(perfiles)
+
+
+def leer_monto(texto):
+    """'2000', '$2,000', '2.000', '2k', '2 mil', '1500.50 usd' -> float, o None.
+    Devuelve 'pesos' si la persona habla de pesos (los precios están en dólares)."""
+    t = (texto or "").strip().lower()
+    if re.search(r"\b(mxn|pesos?)\b", t):
+        return "pesos"
+    t = re.sub(r"\b(usd|us|dlls?|d[oó]lares?|dolares?|de)\b|[$\s]", "", t)
+    m = re.fullmatch(r"(\d[\d,.]*)(k|mil)?", t)
+    if not m:
+        return None
+    num, mult = m.group(1), 1000 if m.group(2) else 1
+    num = num.replace(",", "")
+    if re.fullmatch(r"\d{1,3}(\.\d{3})+", num):  # 2.000 = dos mil
+        num = num.replace(".", "")
+    try:
+        return float(num) * mult
+    except ValueError:
+        return None
+
+
+def riesgo_de(perfil):
+    return (perfil or {}).get("riesgo") or RIESGO_PCT
+
+
+def tamano_posicion(perfil, entrada, stop):
+    """Cuánto comprar para que, si toca el stop, la pérdida sea el riesgo % del
+    presupuesto (y nunca más de POSICION_MAX_PCT % del presupuesto)."""
+    monto = perfil["monto"]
+    arriesgar = monto * riesgo_de(perfil) / 100
+    distancia = (entrada - stop) / entrada
+    if distancia <= 0:
+        return None
+    tope = monto * POSICION_MAX_PCT / 100
+    pos = min(tope, arriesgar / distancia)
+    return {"monto": monto, "arriesgar": arriesgar, "distancia": distancia, "pos": pos,
+            "btc": pos / entrada, "perdida": pos * distancia, "tope": pos >= tope}
+
+
+def _ganancia(t, entrada, objetivo):
+    return t["pos"] * (objetivo - entrada) / entrada
+
+
+def _btc(x):
+    return f"{x:.5f}".rstrip("0").rstrip(".")
+
+
+def texto_sin_presupuesto():
+    return ("Para darte cantidades según tu dinero, dime cuánto tienes para invertir: "
+            "escribe /presupuesto y el monto en dólares, por ejemplo /presupuesto 2000")
+
+
+def bloque_personal(perfil, ctx):
+    """Líneas solo para una persona, según su presupuesto. `ctx["tipo"]`:
+    'senal' (mensaje completo), 'resumen' (una o dos líneas), o 'stop', 'obj1',
+    'obj2' (avisos del plan de COMPRAR)."""
+    if not ctx:
+        return []
+    tipo = ctx["tipo"]
+    monto = (perfil or {}).get("monto")
+    if not monto:
+        return [texto_sin_presupuesto()] if tipo in ("senal", "resumen") else []
+    r = riesgo_de(perfil)
+
+    if tipo in ("stop", "obj1", "obj2"):
+        plan = ctx["plan"]
+        if plan.get("tipo") != "comprar":
+            return []
+        base = plan["precio"]
+        t = tamano_posicion(perfil, base, plan["stop"])
+        if not t:
+            return []
+        si = f"Para ti: si compraste lo sugerido (unos {fmt(t['pos'])} a {fmt(base)})"
+        if tipo == "stop":
+            return [f"{si}, vender aquí es perder unos {fmt(t['perdida'])} "
+                    f"({t['perdida'] / monto * 100:.1f}% de tus {fmt(monto)}). Es la pérdida pequeña "
+                    "que estaba planeada: el resto de tu dinero sigue a salvo."]
+        g = _ganancia(t, base, plan[tipo])
+        if tipo == "obj1":
+            return [f"{si}, vas ganando unos {fmt(g)}. Vender la mitad asegura unos {fmt(g / 2)}."]
+        return [f"{si}, vas ganando unos {fmt(g)} ({g / monto * 100:+.1f}% de tu presupuesto)."]
+
+    sig, precio = ctx.get("sig"), ctx.get("precio")
+    if sig is None:
+        return []
+    corto = tipo == "resumen"
+    cabeza = f"Para ti (presupuesto {fmt(monto)}, arriesgando {r:g}% = {fmt(monto * r / 100)} por operación):"
+    if sig["senal"] == "comprar":
+        plan = ctx.get("plan") or {"precio": sig["cierre"], "stop": sig["stop"],
+                                   "obj1": sig["obj1"], "obj2": sig["obj2"]}
+        entrada = precio or plan["precio"]
+        if entrada >= plan["obj1"]:
+            return [f"Para ti: el precio ya llegó al objetivo 1 ({fmt(plan['obj1'])}). Comprar ahora "
+                    f"sería entrar tarde; mejor esperar un retroceso o la próxima señal. Tus "
+                    f"{fmt(monto)} esperan."]
+        t = tamano_posicion(perfil, entrada, plan["stop"])
+        if not t:
+            return []
+        g1, g2 = _ganancia(t, entrada, plan["obj1"]), _ganancia(t, entrada, plan["obj2"])
+        if corto:
+            return [f"Para ti: comprar unos {fmt(t['pos'])} ({_btc(t['btc'])} BTC). Si toca el stop "
+                    f"pierdes ~{fmt(t['perdida'])}; en el objetivo 1 ganas ~{fmt(g1)}. Detalle: /senal"]
+        lineas = [cabeza,
+                  f"- Comprar en total unos {fmt(t['pos'])} ({_btc(t['btc'])} BTC a {fmt(entrada)}), "
+                  f"mejor en 2 o 3 compras de {fmt(t['pos'] / 3)} a {fmt(t['pos'] / 2)}."]
+        if t["tope"]:
+            lineas.append(f"- Es lo máximo que sugiero en una sola operación ({POSICION_MAX_PCT:g}% de tu "
+                          "presupuesto): no conviene poner todos los huevos en la misma canasta.")
+        lineas += [
+            f"- Si toca el stop ({fmt(plan['stop'])}): pierdes unos {fmt(t['perdida'])} "
+            f"({t['perdida'] / monto * 100:.1f}% de tu dinero).",
+            f"- Si llega al objetivo 1 ({fmt(plan['obj1'])}): ganas unos {fmt(g1)}. "
+            f"Al objetivo 2 ({fmt(plan['obj2'])}): unos {fmt(g2)}.",
+            f"- El resto ({fmt(monto - t['pos'])}) se queda en efectivo para otras oportunidades.",
+        ]
+        if not t["tope"]:
+            lineas.append(f"¿Por qué no más? El stop está {t['distancia'] * 100:.{0 if t['distancia'] >= 0.1 else 1}f}% abajo; comprando "
+                          f"esto, si la idea falla pierdes solo {fmt(t['arriesgar'])}. Así puedes "
+                          "equivocarte varias veces seguidas sin quedarte sin dinero. Para arriesgar "
+                          "más por operación: /riesgo 2")
+        return lineas
+    if sig["senal"] == "vender":
+        if corto:
+            return [f"Para ti: no comprar por ahora; tus {fmt(monto)} esperan en efectivo."]
+        return [cabeza,
+                f"- No compres ahora: tus {fmt(monto)} se quedan en efectivo.",
+                "- Si ya compraste Bitcoin antes, vender una parte protege lo que tienes.",
+                "- Cuando la señal cambie a COMPRAR te digo cuánto comprar exactamente."]
+    if corto:
+        return [f"Para ti: hoy no hay nada que hacer; tus {fmt(monto)} esperan. "
+                "Cuando haya señal de COMPRAR te digo cuánto comprar."]
+    return [cabeza,
+            "- Por ahora no compres. Cuando la señal diga COMPRAR te digo cuánto comprar, "
+            "cuánto podrías ganar y cuánto perderías.",
+            f"- Si prefieres ir acumulando a largo plazo sin seguir señales, otra opción es comprar "
+            f"una cantidad fija cada mes, por ejemplo {fmt(monto * 0.05)} a {fmt(monto * 0.10)} "
+            "(5 a 10% de tu presupuesto), sin importar el precio."]
+
+
+def contexto_resumen(est, ind, precio):
+    sig = (ind or {}).get("senal")
+    if sig is None:
+        return None
+    return {"tipo": "resumen", "sig": sig, "plan": plan_vigente(est, sig), "precio": precio}
+
+
+PREGUNTA_PRESUPUESTO = (
+    "Pregunta rápida para ajustar mis sugerencias a ti:\n"
+    "¿Cuánto dinero tienes disponible para invertir en Bitcoin, en dólares (USD)?\n\n"
+    "Contéstame solo con el número, por ejemplo: 2000\n\n"
+    "Con eso, cuando haya señal de compra te digo cuánto comprar, cuánto podrías ganar en los "
+    "objetivos y cuánto perderías si toca el stop. Solo tú lo ves (a los demás usuarios del bot "
+    "no se les muestra) y lo puedes cambiar cuando quieras con /presupuesto.")
+
+
+def preguntar_presupuestos(est):
+    """Le pregunta (una sola vez) a cada usuario que aún no dijo su presupuesto."""
+    perfiles = leer_perfiles(est)
+    cambio = False
+    for chat_id in sorted(CHATS_AUTORIZADOS):
+        p = perfiles.setdefault(chat_id, {})
+        if p.get("monto") or p.get("preguntado"):
+            continue
+        if enviar_telegram(PREGUNTA_PRESUPUESTO, chat_id):
+            p["preguntado"] = True
+            cambio = True
+    if cambio:
+        guardar_perfiles(est, perfiles)
+        log("Pregunté el presupuesto a usuarios nuevos.")
+
+
+def poner_presupuesto(est, chat_id, monto):
+    """Guarda el monto y contesta con lo que significa, incluida la señal de hoy."""
+    if monto == "pesos":
+        return ("Los precios que uso están en dólares. Escríbeme el monto en dólares (USD), por "
+                "ejemplo /presupuesto 2000")
+    if monto is None or monto < PRESUPUESTO_MIN:
+        return (f"No entendí el monto. Escríbelo en dólares, por ejemplo /presupuesto 2000 "
+                f"(mínimo {fmt(PRESUPUESTO_MIN)}).")
+    perfiles = leer_perfiles(est)
+    perfil = perfiles.setdefault(chat_id, {})
+    perfil.update(monto=round(monto, 2), preguntado=True)
+    guardar_perfiles(est, perfiles)
+    r = riesgo_de(perfil)
+    lineas = [f"Listo: tu presupuesto para invertir es {fmt(monto)}.",
+              "",
+              f"Regla que voy a usar: en cada operación arriesgas como máximo el {r:g}% "
+              f"({fmt(monto * r / 100)}). Es decir, compro una cantidad tal que, si el precio toca el "
+              f"stop loss, pierdes solo eso. Con {fmt(monto)} podrías equivocarte 10 veces seguidas y "
+              f"te quedaría más del {100 - 10 * r:.0f}%.",
+              "Lo puedes cambiar con /riesgo (por ejemplo /riesgo 2). Más del 2% no lo recomiendo."]
+    lineas += _bloque_de_hoy(est, perfil)
+    lineas += ["", "Para cambiar el monto: /presupuesto 3000 | para borrarlo: /presupuesto borrar"]
+    return "\n".join(lineas)
+
+
+def _bloque_de_hoy(est, perfil):
+    try:
+        precio, _ = precio_actual()
+        sig = leer_indicadores(est)["senal"]
+    except Exception:  # noqa: BLE001
+        return []
+    if sig is None:
+        return []
+    extra = bloque_personal(perfil, {"tipo": "senal", "sig": sig, "plan": plan_vigente(est, sig),
+                                     "precio": precio})
+    return ["", f"Hoy la señal dice: {NOMBRE_SENAL[sig['senal']]}."] + extra[1:]
+
+
+def atender_presupuesto(est, chat_id, texto):
+    """/presupuesto, /presupuesto 2000, /presupuesto borrar."""
+    partes = (texto or "").strip().split(maxsplit=1)
+    arg = partes[1].strip() if len(partes) > 1 else ""
+    perfiles = leer_perfiles(est)
+    perfil = perfiles.get(chat_id) or {}
+    if arg.lower() in ("borrar", "quitar", "eliminar", "0"):
+        perfiles[chat_id] = {"preguntado": True}
+        guardar_perfiles(est, perfiles)
+        return "Listo, borré tu presupuesto. Las señales vuelven a ser generales."
+    if arg:
+        return poner_presupuesto(est, chat_id, leer_monto(arg))
+    if perfil.get("monto"):
+        r = riesgo_de(perfil)
+        return (f"Tu presupuesto: {fmt(perfil['monto'])}. Riesgo por operación: {r:g}% "
+                f"({fmt(perfil['monto'] * r / 100)}).\n\n"
+                "Para cambiarlo escribe /presupuesto y el nuevo monto, por ejemplo /presupuesto 3000\n"
+                "Para el riesgo: /riesgo 1 (prudente) o /riesgo 2 (máximo recomendado)\n"
+                "Para borrarlo: /presupuesto borrar")
+    perfiles.setdefault(chat_id, {})["preguntado"] = True
+    guardar_perfiles(est, perfiles)
+    return PREGUNTA_PRESUPUESTO
+
+
+def atender_riesgo(est, chat_id, texto):
+    """/riesgo 2 -> arriesgar 2% del presupuesto por operación."""
+    partes = (texto or "").strip().split(maxsplit=1)
+    perfiles = leer_perfiles(est)
+    perfil = perfiles.setdefault(chat_id, {})
+    if len(partes) < 2:
+        return (f"Ahora arriesgas el {riesgo_de(perfil):g}% de tu presupuesto por operación.\n"
+                "Cámbialo con /riesgo y un número, por ejemplo /riesgo 2\n"
+                "1% es prudente, 2% es el máximo que se suele recomendar.")
+    try:
+        r = float(partes[1].replace("%", "").replace(",", ".").strip())
+    except ValueError:
+        r = 0
+    if not 0.25 <= r <= 10:
+        return "Escribe un porcentaje entre 0.25 y 10, por ejemplo /riesgo 1"
+    perfil["riesgo"] = r
+    perfil["preguntado"] = True
+    guardar_perfiles(est, perfiles)
+    texto = f"Listo: en cada operación arriesgas como máximo el {r:g}% de tu presupuesto"
+    if perfil.get("monto"):
+        texto += f" ({fmt(perfil['monto'] * r / 100)} de {fmt(perfil['monto'])})"
+    texto += "."
+    if r > 2:
+        texto += ("\nOjo: más del 2% es agresivo. Unas cuantas operaciones malas seguidas te "
+                  "pueden hacer perder una buena parte de tu dinero.")
+    if not perfil.get("monto"):
+        texto += "\n\n" + texto_sin_presupuesto()
+    return texto
+
+
 # ---------------------------------------------------------------- comandos de Telegram
 COMANDOS = [
     ("precio", "Precio actual y cambio en 1 h y 24 h"),
     ("senal", "Señal de compra/venta por tendencia, con stop loss y objetivos"),
     ("estado", "Resumen completo con indicadores y qué considerar"),
+    ("presupuesto", "Cuánto tienes para invertir: ajusta las señales a tu dinero"),
+    ("riesgo", "Cuánto de tu presupuesto arriesgar por operación (1% normal)"),
     ("ayuda", "Lista de comandos"),
 ]
 SINONIMOS = {
@@ -1220,6 +1559,9 @@ SINONIMOS = {
     "estado": "estado", "resumen": "estado", "e": "estado", "indicadores": "estado",
     "senal": "senal", "señal": "senal", "s": "senal", "sugerencia": "senal", "tendencia": "senal",
     "trading": "senal", "comprar": "senal", "vender": "senal",
+    "presupuesto": "presupuesto", "dinero": "presupuesto", "capital": "presupuesto",
+    "invertir": "presupuesto", "monto": "presupuesto",
+    "riesgo": "riesgo",
     "ayuda": "ayuda", "help": "ayuda", "start": "ayuda", "comandos": "ayuda",
 }
 
@@ -1251,37 +1593,51 @@ def texto_precio():
     return "\n".join(lineas)
 
 
-def texto_estado():
+def texto_estado(est=None):
+    """Devuelve (texto, contexto); el contexto sirve para agregar la parte personal."""
+    est = est if est is not None else cargar_estado()
     precio, _ = precio_actual()
-    return resumen(precio, leer_indicadores(), "Estado de Bitcoin (a pedido)", cargar_estado())
+    ind = leer_indicadores(est)
+    return (resumen(precio, ind, "Estado de Bitcoin (a pedido)", est),
+            contexto_resumen(est, ind, precio))
 
 
-def texto_senal():
+def texto_senal(est=None):
+    """Devuelve (texto, contexto); el contexto sirve para agregar la parte personal."""
+    est = est if est is not None else cargar_estado()
     precio, _ = precio_actual()
-    ind = leer_indicadores()
+    ind = leer_indicadores(est)
     if ind["senal"] is None:
-        return "No pude calcular la señal ahora mismo (faltan velas diarias). Intenta en unos minutos."
-    est = cargar_estado()
-    lineas = [explicar_senal(ind["senal"], plan_vigente(est, ind["senal"]), precio)]
+        return ("No pude calcular la señal ahora mismo (faltan velas diarias). Intenta en unos minutos.",
+                None)
+    plan = plan_vigente(est, ind["senal"])
+    contexto = {"tipo": "senal", "sig": ind["senal"], "plan": plan, "precio": precio}
+    lineas = [explicar_senal(ind["senal"], plan, precio)]
     terminado = (est.get("senal") or {}).get("tipo")
     if terminado in ("stop", "cumplido"):
         lineas.insert(0, "Ojo: el plan de esta señal ya terminó hoy ("
                       + ("tocó el stop" if terminado == "stop" else "llegó al objetivo 2")
                       + "). Con el próximo cierre diario armo uno nuevo.\n")
-    return "\n".join(lineas)
+        contexto = None  # sin plan vigente no hay cantidades que sugerir
+    return "\n".join(lineas), contexto
 
 
 def texto_ayuda():
     lineas = ["Comandos del monitor de Bitcoin:"]
     lineas += [f"/{c} - {d}" for c, d in COMANDOS]
     lineas += ["", "Además te aviso solo cuando pase algo importante, y te mando "
-               "un resumen cada día."]
+               "un resumen cada día.",
+               "", "Si me dices cuánto tienes para invertir (por ejemplo /presupuesto 2000), en "
+               "cada señal te digo cuánto comprar, cuánto podrías ganar y cuánto perderías. Solo tú "
+               "lo ves."]
     if ESCUCHAR_SEG <= 0:
         lineas.append("Puedo tardar unos minutos en contestar.")
     return "\n".join(lineas)
 
 
-RESPUESTAS = {"precio": texto_precio, "senal": texto_senal, "estado": texto_estado, "ayuda": texto_ayuda}
+RESPUESTAS = {"precio": lambda est: texto_precio(), "senal": texto_senal, "estado": texto_estado,
+              "ayuda": lambda est: texto_ayuda()}
+PERSONALES = {"presupuesto": atender_presupuesto, "riesgo": atender_riesgo}
 
 
 def registrar_comandos(est):
@@ -1306,7 +1662,7 @@ def atender_comandos(est, espera=0):
         return 0
     # Telegram da por leídos los mensajes cuando se pide el siguiente offset.
     est["telegram_offset"] = max(u["update_id"] for u in updates) + 1
-    pedidos = []  # (chat_id, comando)
+    pedidos = []  # (chat_id, comando, texto)
     for u in updates:
         msg = u.get("message") or {}
         chat = msg.get("chat") or {}
@@ -1316,18 +1672,30 @@ def atender_comandos(est, espera=0):
         if chat_id not in CHATS_AUTORIZADOS:
             atender_desconocido(est, chat_id, chat)
             continue
-        cmd = interpretar_comando(msg.get("text"))
-        if cmd is None and msg.get("text"):
+        texto = msg.get("text") or ""
+        cmd = interpretar_comando(texto)
+        if cmd is None and texto and leer_monto(texto) is not None:
+            cmd, texto = "presupuesto", "/presupuesto " + texto  # contestó la pregunta con un número
+        if cmd is None and texto:
             cmd = "ayuda"  # cualquier otro texto: mostrar los comandos
-        if cmd and (chat_id, cmd) not in pedidos:
-            pedidos.append((chat_id, cmd))  # lo mismo varias veces: una respuesta basta
+        if cmd in PERSONALES:
+            pedidos.append((chat_id, cmd, texto))
+        elif cmd and not any(p[:2] == (chat_id, cmd) for p in pedidos):
+            pedidos.append((chat_id, cmd, texto))  # lo mismo varias veces: una respuesta basta
     cache = {}  # si dos personas piden lo mismo, se calcula una vez
-    for chat_id, cmd in pedidos:
+    for chat_id, cmd, texto in pedidos:
+        # Nunca se escribe el monto en el registro: los registros de GitHub son públicos.
         log(f"Comando de Telegram: /{cmd}" + ("" if chat_id == TELEGRAM_CHAT_ID else " (amigo)"))
         try:
+            if cmd in PERSONALES:
+                enviar_telegram(PERSONALES[cmd](est, chat_id, texto), chat_id)
+                continue
             if cmd not in cache:
-                cache[cmd] = RESPUESTAS[cmd]()
-            enviar_telegram(cache[cmd], chat_id)
+                r = RESPUESTAS[cmd](est)
+                cache[cmd] = r if isinstance(r, tuple) else (r, None)
+            base, contexto = cache[cmd]
+            extra = bloque_personal(leer_perfiles(est).get(chat_id), contexto)
+            enviar_telegram(base + ("\n\n" + "\n".join(extra) if extra else ""), chat_id)
         except Exception as e:  # noqa: BLE001
             log(f"Error al contestar /{cmd}: {e!r}")
     # Confirmar lo leído aunque la corrida termine aquí.
@@ -1395,6 +1763,7 @@ def monitor():
             revisar(est, historial)
             guardar_estado(est)
             registrar_comandos(est)
+            preguntar_presupuestos(est)
             # En vez de dormir, escucha comandos: así contesta al instante.
             escuchar(est, INTERVALO_SEG)
         except Exception as e:  # noqa: BLE001  # un error raro no debe tumbar el monitor
@@ -1415,6 +1784,7 @@ def una_vez():
     try:
         registrar_comandos(est)
         atender_comandos(est)
+        preguntar_presupuestos(est)
     except Exception as e:  # noqa: BLE001
         log(f"Error con los comandos: {e!r}")
     revisar(est, forzar_indicadores=True)
@@ -1438,7 +1808,7 @@ if __name__ == "__main__":
         if "--enviar" in args:
             enviar_telegram(texto)
     elif "--senal" in args:
-        print(texto_senal())
+        print(texto_senal()[0])
     elif "--chat-id" in args:
         mostrar_chat_id()
     elif "--prueba" in args:
