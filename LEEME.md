@@ -62,6 +62,8 @@ Escríbele al bot en Telegram (también aparecen en el botón de menú **/**):
 | `/precio` | Precio actual, cambio en 1 hora y en 24 horas, y tus niveles |
 | `/senal` | Señal de trading: comprar / vender / esperar, por qué, stop loss y objetivos |
 | `/estado` | Resumen completo: RSI, MACD, medias móviles y qué considerar |
+| `/presupuesto` | Cuánto tienes para invertir, en dólares (`/presupuesto 2000`). Ver abajo |
+| `/riesgo` | Qué % de tu presupuesto arriesgar por operación (`/riesgo 2`) |
 | `/ayuda` | La lista de comandos |
 
 También entiende las palabras sin diagonal (`precio`, `estado`, `resumen`).
@@ -89,6 +91,31 @@ diario. Los avisos técnicos (por ejemplo, si el monitor no logra obtener el
 precio) y el aviso de que alguien desconocido le escribió te llegan solo a ti.
 Para quitar a alguien, bórralo de la lista.
 
+### Sugerencias según el presupuesto de cada quien
+El bot le pregunta una vez a cada usuario cuánto tiene para invertir (se
+contesta con el número, en dólares). Se puede cambiar cuando sea con
+`/presupuesto 3000` o borrar con `/presupuesto borrar`.
+
+Con eso, en cada señal (alertas, `/senal`, `/estado` y resumen diario) cada
+persona recibe además una parte **solo para ella**:
+
+- **COMPRAR**: cuánto comprar en dólares y en BTC, cuánto ganaría en los
+  objetivos 1 y 2 y cuánto perdería si toca el stop.
+- **VENDER / ESPERAR**: que no compre y su dinero espere; y la opción de
+  comprar una cantidad fija cada mes si prefiere acumular a largo plazo.
+- **Stop u objetivo alcanzado**: cuánto habría perdido o ganado con lo sugerido.
+
+Cómo se calcula cuánto comprar: se arriesga como máximo el `RIESGO_PCT` % del
+presupuesto (1 % por defecto; cada quien lo cambia con `/riesgo`). Si el stop
+está a 10 % del precio y tu presupuesto es $2,000, arriesgar 1 % ($20) quiere
+decir comprar $200: si toca el stop pierdes $20. Nunca sugiere poner más del
+`POSICION_MAX_PCT` % (50) del presupuesto en una sola operación.
+
+Privacidad: el monto de cada quien solo se le manda a esa persona, nunca se
+escribe en los registros de GitHub (que son públicos) y se guarda cifrado con
+una clave sacada del token del bot. Si cambias el token, el bot vuelve a
+preguntar.
+
 ### Cambiar los ajustes sin tocar el código
 En **Settings → Secrets and variables → Actions → Variables** crea las que
 quieras cambiar (por ejemplo `NIVELES_PCT` = `5`). La siguiente corrida
@@ -108,6 +135,8 @@ estás en otro lugar (por ejemplo `America/Bogota`, `Europe/Madrid`).
 | RSI_ALTO | 70 | Por encima = sobrecompra |
 | RSI_BAJO | 30 | Por debajo = sobreventa |
 | MACD_1H_ALERTAS | 0 | 1 = también alertar cruces de MACD en 1 hora |
+| RIESGO_PCT | 1 | % del presupuesto que se arriesga por operación (si la persona no eligió otro con /riesgo) |
+| POSICION_MAX_PCT | 50 | Máximo % del presupuesto en una sola compra |
 | RESUMEN_HORA | 8 | Hora local del resumen diario (-1 lo apaga) |
 | ZONA_HORARIA | UTC (America/Mexico_City en GitHub) | Zona para el resumen diario |
 | ESCUCHAR_SEG | 210 (en GitHub) | Segundos que cada corrida se queda contestando comandos (0 = solo al arrancar) |
