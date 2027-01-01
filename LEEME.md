@@ -64,6 +64,7 @@ Escríbele al bot en Telegram (también aparecen en el botón de menú **/**):
 | `/estado` | Resumen completo: RSI, MACD, medias móviles y qué considerar |
 | `/presupuesto` | Cuánto tienes para invertir, en dólares (`/presupuesto 2000`). Ver abajo |
 | `/riesgo` | Qué % de tu presupuesto arriesgar por operación (`/riesgo 2`) |
+| `/entrada` | Tus dos precios para decidir cuándo entrar (`/entrada 51600 47600`). Ver abajo |
 | `/ayuda` | La lista de comandos |
 
 También entiende las palabras sin diagonal (`precio`, `estado`, `resumen`).
@@ -115,6 +116,22 @@ Privacidad: el monto de cada quien solo se le manda a esa persona, nunca se
 escribe en los registros de GitHub (que son públicos) y se guarda cifrado con
 una clave sacada del token del bot. Si cambias el token, el bot vuelve a
 preguntar.
+
+### Plan de entrada: cuándo meter el dinero
+Para quien tiene su dinero afuera y espera el momento de entrar. Se manda
+`/entrada` con dos precios, por ejemplo `/entrada 51600 47600`:
+
+- **El más alto**: cuando un día **cierra** arriba de ahí (6 pm hora de México),
+  avisa. Si la señal del bot también dice COMPRAR, es una **posible entrada** y
+  dice cuánto comprar según tu presupuesto. Si no, dice que sigas esperando y
+  vuelve a avisar cuando se cumplan las dos cosas.
+- **El más bajo**: cuando el precio baja de ahí, avisa que sigas esperando.
+- Si después de un cierre arriba el precio vuelve a cerrar abajo, también avisa.
+
+Mientras falte el cierre, las señales de COMPRAR te recuerdan que tu plan todavía
+no se cumple. `/entrada` solo muestra cómo va; `/entrada borrar` lo quita. Cada
+quien tiene su propio plan, guardado igual que el presupuesto. El bot solo avisa:
+no compra ni vende.
 
 ### Cambiar los ajustes sin tocar el código
 En **Settings → Secrets and variables → Actions → Variables** crea las que
