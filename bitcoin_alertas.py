@@ -25,7 +25,8 @@ Reglas:
      día) y cuando el precio toca el stop o un objetivo. SENAL_ALERTAS=0 la calla.
   8. Plan de entrada de cada usuario (/entrada 51600 47600): avisa cuando un día
      CIERRA arriba del primer precio (y si la señal también dice COMPRAR), y
-     cuando el precio baja del segundo, para seguir esperando.
+     cuando el precio baja del segundo, para seguir esperando. Si el mercado se
+     aleja de esos precios, propone dos nuevos (se aceptan con /entrada_nueva).
   9. Resumen diario a la hora RESUMEN_HORA (sirve también para saber que el
      monitor sigue vivo).
 
@@ -583,6 +584,7 @@ def calcular_senal(v, previa=None):
         "tendencia": tendencia, "puntos": puntos, "fuerza": fuerza, "adx": adx,
         "impulso": impulso, "rsi": rsi, "atr": atr, "cierre": cierre, "ma200": ma200,
         "votos": votos, "fecha": datetime.fromtimestamp(v[-1][0], timezone.utc).strftime("%Y-%m-%d"),
+        "recientes": v[-10:],  # para proponer precios de entrada
         # Comprar: stop abajo, objetivos arriba. Vender: al revés.
         "stop": _redondo(cierre - s * distancia),
         "obj1": _redondo(cierre + s * distancia),
@@ -1579,6 +1581,77 @@ def atender_riesgo(est, chat_id, texto):
 #   fase:   lo último que se le avisó sobre los cierres: "espera", "sin_senal"
 #           (cerró arriba, falta la señal) o "entrada" (se cumplió todo).
 #   fecha:  última vela diaria ya revisada. bajo_avisado: ya se avisó la baja.
+#   desde:  vela del día en que se guardó el plan.
+#   propuesta: {"arriba", "abajo", "fecha"}, los últimos precios nuevos propuestos.
+VIEJO_ATR = 4            # el plan queda viejo si el cierre está a más de 4 "días normales" (ATR)
+VIEJO_DIAS = 30          # ...o si tiene 30 días y los precios que tocarían hoy ya son otros
+VIEJO_REPETIR_DIAS = 14  # si no lo cambia, recordárselo cada tanto
+PROPUESTA_DIAS = 3       # una propuesta más vieja que esto se vuelve a calcular
+
+
+def _dias_entre(a, b):
+    return (datetime.strptime(b, "%Y-%m-%d") - datetime.strptime(a, "%Y-%m-%d")).days
+
+
+def proponer_entrada(sig):
+    """Dos precios nuevos: el máximo y el mínimo de los últimos 10 días, sin
+    quedar ni muy cerca (1 ATR) ni muy lejos (2.5 ATR) del último cierre."""
+    c, atr = sig["cierre"], sig["atr"]
+    maximo, minimo = max(v[3] for v in sig["recientes"]), min(v[4] for v in sig["recientes"])
+    return {"arriba": _redondo(min(max(maximo, c + atr), c + 2.5 * atr)),
+            "abajo": _redondo(max(min(minimo, c - atr), c - 2.5 * atr)), "fecha": sig["fecha"]}
+
+
+def plan_viejo(e, sig):
+    """Por qué el plan ya quedó viejo, o None. Pide 3 cierres seguidos fuera de
+    los dos precios para no mover el plan por la caída o subida de un solo día."""
+    if e["fase"] == "entrada" or not e.get("desde") or sig["fecha"] <= e["desde"]:
+        return None
+    c, ultimos = sig["cierre"], [v[2] for v in sig["recientes"][-3:]]
+    if all(x < e["abajo"] for x in ultimos) and e["arriba"] - c > VIEJO_ATR * sig["atr"]:
+        return (f"Bitcoin lleva 3 días cerrando abajo de {fmt(e['abajo'])}. Esperar hasta "
+                f"{fmt(e['arriba'])} sería perderte buena parte de un rebote.")
+    if all(x > e["arriba"] for x in ultimos) and c - e["arriba"] > VIEJO_ATR * sig["atr"]:
+        return f"Bitcoin ya subió mucho más que tu nivel de {fmt(e['arriba'])} sin que se diera la entrada."
+    dias = _dias_entre(e["desde"], sig["fecha"])
+    n = proponer_entrada(sig)
+    if dias >= VIEJO_DIAS and max(abs(n["arriba"] - e["arriba"]), abs(n["abajo"] - e["abajo"])) > sig["atr"]:
+        return f"Los guardaste hace {dias} días y el mercado ya se movió."
+    return None
+
+
+def texto_propuesta(e, motivo):
+    n = e["propuesta"]
+    return "\n".join([
+        "Tu plan de entrada: tus precios ya quedaron viejos", "", motivo, "",
+        f"Ahora tienes: {fmt(e['arriba'])} y {fmt(e['abajo'])}",
+        f"Te propongo: {fmt(n['arriba'])} y {fmt(n['abajo'])}",
+        "Salen del máximo y el mínimo de los últimos 10 días y de cuánto se mueve Bitcoin en un "
+        "día normal.", "",
+        "Para usar los nuevos, toca aquí: /entrada_nueva",
+        f"Para poner otros, escribe por ejemplo: /entrada {n['arriba']:.0f} {n['abajo']:.0f}",
+        "Si no haces nada, se quedan los de ahora.", "",
+        "Cambiar los precios no es una señal de compra: solo mueve los avisos."])
+
+
+def atender_entrada_nueva(est, chat_id, texto):
+    """/entrada_nueva: acepta la última propuesta de precios."""
+    perfiles = leer_perfiles(est)
+    e = (perfiles.get(chat_id) or {}).get("entrada")
+    n = (e or {}).get("propuesta")
+    if not n:
+        return "No tengo precios nuevos pendientes para ti. Para ver tu plan: /entrada"
+    sig = leer_indicadores(est)["senal"]
+    if sig is None:
+        return "No pude revisar el mercado ahora mismo, así que no cambié nada. Intenta en unos minutos."
+    if _dias_entre(n["fecha"], sig["fecha"]) > PROPUESTA_DIAS:
+        e["propuesta"] = proponer_entrada(sig)
+        guardar_perfiles(est, perfiles)
+        return texto_propuesta(e, "La propuesta anterior ya tenía varios días, así que la volví a calcular. "
+                                  "Todavía no cambié nada.")
+    return atender_entrada(est, chat_id, f"/entrada {n['arriba']:.0f} {n['abajo']:.0f}")
+
+
 def leer_dos_precios(texto):
     """'51600 47600', '$51,600 y 47.600', '51.6k 47.6k' -> (51600, 47600), o None."""
     partes = re.findall(r"\d[\d.,]*(?:\s?(?:k|mil)\b)?", (texto or "").lower())
@@ -1663,6 +1736,17 @@ def revisar_entradas(est, sig, precio):
         elif e["bajo_avisado"] and precio > e["abajo"] * (1 + HISTERESIS):
             e["bajo_avisado"] = False
             cambio = True
+        if sig and not e.get("desde"):
+            e["desde"] = sig["fecha"]
+            cambio = True
+        motivo = plan_viejo(e, sig) if sig else None
+        if motivo and (not e.get("viejo_aviso")
+                       or _dias_entre(e["viejo_aviso"], sig["fecha"]) >= VIEJO_REPETIR_DIAS):
+            e["propuesta"] = proponer_entrada(sig)
+            if enviar_telegram(texto_propuesta(e, motivo), chat_id):
+                e["viejo_aviso"] = sig["fecha"]
+                cambio = True
+                log("Plan de entrada: propuse precios nuevos.")
     if cambio:
         guardar_perfiles(est, perfiles)
 
@@ -1705,7 +1789,7 @@ def atender_entrada(est, chat_id, texto):
     else:
         fase, motivo = fase_entrada(e, est, sig, precio)
         if arg:  # lo de hoy ya se contesta aquí: no repetirlo como aviso
-            e["fecha"], e["fase"] = sig["fecha"], fase
+            e["fecha"], e["fase"], e["desde"] = sig["fecha"], fase, sig["fecha"]
         if fase == "espera":
             lineas += [f"Cómo va hoy: ESPERAR. Precio {fmt(precio)}; el último día cerró en "
                        f"{fmt(sig['cierre'])} y la señal dice {NOMBRE_SENAL[sig['senal']]}."]
@@ -1713,7 +1797,11 @@ def atender_entrada(est, chat_id, texto):
                 lineas.append("El precio ya está abajo de tu nivel bajo.")
         else:
             lineas.append(texto_fase(perfil, est, sig, precio, fase, motivo))
-    if arg:
+        motivo = plan_viejo(e, sig)
+        if motivo:
+            e["propuesta"] = proponer_entrada(sig)
+            lineas += ["", texto_propuesta(e, motivo)]
+    if arg or (e.get("propuesta") and sig):
         guardar_perfiles(est, perfiles)
     lineas += ["", "El día cierra a las 6 pm hora de México. Solo aviso: no compro ni vendo por ti.",
                "Para cambiarlo, manda /entrada con otros dos precios. Para quitarlo: /entrada borrar"]
@@ -1739,6 +1827,7 @@ SINONIMOS = {
     "invertir": "presupuesto", "monto": "presupuesto",
     "riesgo": "riesgo",
     "entrada": "entrada", "entrar": "entrada", "plan": "entrada",
+    "entrada_nueva": "entrada_nueva",
     "ayuda": "ayuda", "help": "ayuda", "start": "ayuda", "comandos": "ayuda",
 }
 
@@ -1814,7 +1903,8 @@ def texto_ayuda():
 
 RESPUESTAS = {"precio": lambda est: texto_precio(), "senal": texto_senal, "estado": texto_estado,
               "ayuda": lambda est: texto_ayuda()}
-PERSONALES = {"presupuesto": atender_presupuesto, "riesgo": atender_riesgo, "entrada": atender_entrada}
+PERSONALES = {"presupuesto": atender_presupuesto, "riesgo": atender_riesgo, "entrada": atender_entrada,
+              "entrada_nueva": atender_entrada_nueva}
 
 
 def registrar_comandos(est):
