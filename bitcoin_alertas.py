@@ -23,7 +23,10 @@ Reglas:
      combina con el MACD y el RSI en COMPRAR / VENDER / ESPERAR, con confianza,
      stop loss y objetivos (según el ATR). Avisa cuando cambia (máximo una vez al
      día) y cuando el precio toca el stop o un objetivo. SENAL_ALERTAS=0 la calla.
-  8. Resumen diario a la hora RESUMEN_HORA (sirve también para saber que el
+  8. Plan de entrada de cada usuario (/entrada 51600 47600): avisa cuando un día
+     CIERRA arriba del primer precio (y si la señal también dice COMPRAR), y
+     cuando el precio baja del segundo, para seguir esperando.
+  9. Resumen diario a la hora RESUMEN_HORA (sirve también para saber que el
      monitor sigue vivo).
 
 Además contesta a pedido. Escríbele al bot en Telegram:
@@ -32,6 +35,7 @@ Además contesta a pedido. Escríbele al bot en Telegram:
   /estado   resumen completo con indicadores y qué considerar
   /presupuesto  cuánto tiene cada quien para invertir (p. ej. /presupuesto 2000)
   /riesgo   % del presupuesto que arriesga por operación (RIESGO_PCT, 1 por defecto)
+  /entrada  sus dos precios para decidir cuándo entrar (p. ej. /entrada 51600 47600)
   /ayuda    lista de comandos
 Con el presupuesto, cada señal le dice a esa persona (solo a ella) cuánto comprar,
 cuánto ganaría en los objetivos y cuánto perdería en el stop. Se guarda cifrado.
@@ -1234,6 +1238,7 @@ def revisar_indicadores(est, ind, precio):
         est["lado_ma_larga"] = lado
 
     revisar_senal(est, ind["senal"], precio)
+    revisar_entradas(est, ind["senal"], precio)
 
 
 # ---------------------------------------------------------------- presupuesto de cada usuario
@@ -1274,7 +1279,7 @@ def descifrar(texto):
 
 
 def leer_perfiles(est):
-    """{chat_id: {"monto": dólares, "riesgo": %, "preguntado": bool}}"""
+    """{chat_id: {"monto": dólares, "riesgo": %, "preguntado": bool, "entrada": plan de entrada}}"""
     texto = (est or {}).get("perfiles_cifrado")
     return (descifrar(texto) or {}) if texto else {}
 
@@ -1335,6 +1340,25 @@ def texto_sin_presupuesto():
 
 
 def bloque_personal(perfil, ctx):
+    """Líneas solo para una persona: las de su presupuesto más su plan de entrada.
+    Si la señal dice COMPRAR pero a su plan le falta el cierre, manda el plan:
+    así no recibe un "compra" y un "espera" a la vez."""
+    e, sig = (perfil or {}).get("entrada"), (ctx or {}).get("sig")
+    if not e or not sig or ctx["tipo"] not in ("senal", "resumen"):
+        return bloque_presupuesto(perfil, ctx)
+    if sig["cierre"] > e["arriba"]:
+        return bloque_presupuesto(perfil, ctx)
+    falta = (f"falta que un día cierre arriba de {fmt(e['arriba'])} "
+             f"(el último cerró en {fmt(sig['cierre'])}).")
+    if sig["senal"] == "comprar":
+        return ["Para ti, según tu plan de entrada:",
+                f"- Todavía no compres: la señal ya dice COMPRAR, pero {falta}",
+                "- Cuando se cumplan las dos cosas te aviso y te digo cuánto comprar. "
+                "Para ver o cambiar tu plan: /entrada"]
+    return bloque_presupuesto(perfil, ctx) + [f"Tu plan de entrada: {falta}"]
+
+
+def bloque_presupuesto(perfil, ctx):
     """Líneas solo para una persona, según su presupuesto. `ctx["tipo"]`:
     'senal' (mensaje completo), 'resumen' (una o dos líneas), o 'stop', 'obj1',
     'obj2' (avisos del plan de COMPRAR)."""
@@ -1499,6 +1523,8 @@ def atender_presupuesto(est, chat_id, texto):
     perfil = perfiles.get(chat_id) or {}
     if arg.lower() in ("borrar", "quitar", "eliminar", "0"):
         perfiles[chat_id] = {"preguntado": True}
+        if perfil.get("entrada"):
+            perfiles[chat_id]["entrada"] = perfil["entrada"]
         guardar_perfiles(est, perfiles)
         return "Listo, borré tu presupuesto. Las señales vuelven a ser generales."
     if arg:
@@ -1545,6 +1571,155 @@ def atender_riesgo(est, chat_id, texto):
     return texto
 
 
+# ---------------------------------------------------------------- plan de entrada de cada usuario
+# Dos precios que cada persona elige con /entrada. Se guardan en su perfil
+# cifrado, igual que el presupuesto, y tampoco se escriben en los registros.
+#   arriba: si un día CIERRA por encima, el precio confirmó la subida.
+#   abajo:  si el precio baja de ahí, conviene seguir esperando.
+#   fase:   lo último que se le avisó sobre los cierres: "espera", "sin_senal"
+#           (cerró arriba, falta la señal) o "entrada" (se cumplió todo).
+#   fecha:  última vela diaria ya revisada. bajo_avisado: ya se avisó la baja.
+def leer_dos_precios(texto):
+    """'51600 47600', '$51,600 y 47.600', '51.6k 47.6k' -> (51600, 47600), o None."""
+    partes = re.findall(r"\d[\d.,]*(?:\s?(?:k|mil)\b)?", (texto or "").lower())
+    montos = [leer_monto(p.rstrip(".,")) for p in partes]
+    if len(montos) != 2 or None in montos or montos[0] == montos[1]:
+        return None
+    return max(montos), min(montos)
+
+
+def fase_entrada(e, est, sig, precio):
+    """(fase, motivo) con la última vela cerrada. `motivo` dice qué falta."""
+    if sig["cierre"] <= e["arriba"]:
+        return "espera", ""
+    plan = est.get("senal") or {}
+    if sig["senal"] != "comprar":
+        return "sin_senal", f"la señal del bot dice {NOMBRE_SENAL[sig['senal']]}, no COMPRAR."
+    if plan.get("tipo") != "comprar" or precio <= plan["stop"]:
+        return "sin_senal", "el plan de la última señal de COMPRAR ya terminó; falta una señal nueva."
+    if precio >= plan["obj1"]:
+        return "sin_senal", (f"la señal dice COMPRAR, pero el precio ya llegó a su objetivo 1 "
+                             f"({fmt(plan['obj1'])}): sería entrar tarde.")
+    return "entrada", ""
+
+
+def texto_fase(perfil, est, sig, precio, fase, motivo):
+    """Qué hacer cuando un día cerró arriba del nivel de entrada."""
+    e = perfil["entrada"]
+    cierre = f"El último día cerró en {fmt(sig['cierre'])}, arriba de tu nivel de {fmt(e['arriba'])}."
+    if fase == "sin_senal":
+        return "\n".join(["Tu plan de entrada: va bien, pero todavía NO", "", cierre,
+                          f"Precio ahora: {fmt(precio)}", "",
+                          f"Sigue esperando: {motivo}",
+                          "Te aviso en cuanto se cumplan las dos cosas."])
+    extra = bloque_presupuesto(perfil, {"tipo": "senal", "sig": sig, "plan": plan_vigente(est, sig),
+                                        "precio": precio})
+    return "\n".join(["Tu plan de entrada: POSIBLE ENTRADA", "", cierre,
+                      "La señal del bot también dice COMPRAR. Se cumplieron las dos cosas.",
+                      f"Precio ahora: {fmt(precio)}", ""] + extra +
+                     ["", "Si decides comprar, hazlo por partes y con stop loss (detalle en /senal). "
+                      "Después escribe /entrada borrar para que ya no te avise.", AVISO])
+
+
+def revisar_entradas(est, sig, precio):
+    """Avisa a cada quien según su plan. Los cierres se revisan una vez por vela
+    diaria; la baja, con el precio del momento. Si Telegram falla, no se marca
+    como avisado y se reintenta en la siguiente revisión."""
+    perfiles = leer_perfiles(est)
+    cambio = False
+    for chat_id in sorted(CHATS_AUTORIZADOS):
+        perfil = perfiles.get(chat_id) or {}
+        e = perfil.get("entrada")
+        if not e:
+            continue
+        if sig and sig["fecha"] > e["fecha"]:
+            fase, motivo = fase_entrada(e, est, sig, precio)
+            texto = None
+            if fase == "espera" and e["fase"] != "espera":
+                texto = (f"Tu plan de entrada: vuelve a esperar\n\nEl último día cerró en "
+                         f"{fmt(sig['cierre'])}, otra vez abajo de {fmt(e['arriba'])}: la subida no se "
+                         "sostuvo.\nSi no has comprado, no compres todavía. Si ya compraste, respeta tu "
+                         "stop loss.")
+            elif fase != "espera" and fase != e["fase"] and not (
+                    fase == "sin_senal" and e["fase"] == "entrada"):
+                texto = texto_fase(perfil, est, sig, precio, fase, motivo)
+            if texto is None or enviar_telegram(texto, chat_id):
+                e["fecha"] = sig["fecha"]
+                # Tras avisar la entrada no se repite mientras siga cerrando arriba.
+                if not (fase == "sin_senal" and e["fase"] == "entrada"):
+                    e["fase"] = fase
+                cambio = True
+                if texto:
+                    log("Plan de entrada: aviso por cierre diario.")
+        if precio < e["abajo"] and not e["bajo_avisado"]:
+            if enviar_telegram(
+                    f"Tu plan de entrada: sigue esperando\n\nBitcoin está en {fmt(precio)}, abajo de tu "
+                    f"nivel de {fmt(e['abajo'])}.\nNo te apures a comprar solo porque está más barato: "
+                    "puede seguir bajando. Si ya compraste, respeta tu stop loss.\n"
+                    f"Te aviso si un día cierra arriba de {fmt(e['arriba'])}. Para cambiar tus "
+                    "niveles: /entrada", chat_id):
+                e["bajo_avisado"] = cambio = True
+                log("Plan de entrada: aviso de baja.")
+        elif e["bajo_avisado"] and precio > e["abajo"] * (1 + HISTERESIS):
+            e["bajo_avisado"] = False
+            cambio = True
+    if cambio:
+        guardar_perfiles(est, perfiles)
+
+
+def atender_entrada(est, chat_id, texto):
+    """/entrada, /entrada 51600 47600, /entrada borrar."""
+    partes = (texto or "").strip().split(maxsplit=1)
+    arg = partes[1].strip() if len(partes) > 1 else ""
+    perfiles = leer_perfiles(est)
+    perfil = perfiles.setdefault(chat_id, {})
+    e = perfil.get("entrada")
+    uso = ("Escribe /entrada y dos precios en dólares, por ejemplo:\n/entrada 51600 47600\n\n"
+           "- El más alto: te aviso si un día cierra arriba de ahí, y si la señal también dice COMPRAR.\n"
+           "- El más bajo: te aviso si el precio cae de ahí, para que sigas esperando.")
+    if arg.lower() in ("borrar", "quitar", "eliminar"):
+        if perfil.pop("entrada", None):
+            guardar_perfiles(est, perfiles)
+        return "Listo, borré tu plan de entrada. Ya no te aviso de esos dos precios."
+    if not arg and not e:
+        return "No tienes un plan de entrada.\n\n" + uso
+    precio, _ = precio_actual()
+    if arg:
+        niveles = leer_dos_precios(arg)
+        if not niveles:
+            return "No entendí los precios. " + uso
+        if precio is None:
+            return "No pude obtener el precio ahora mismo, así que no guardé nada. Intenta en unos minutos."
+        if niveles[1] < precio / 3 or niveles[0] > precio * 3:
+            return (f"Revisa los números: entendí {fmt(niveles[0])} y {fmt(niveles[1])}, y Bitcoin está "
+                    f"en {fmt(precio)}. No guardé nada.\n\n" + uso)
+        e = perfil["entrada"] = {"arriba": niveles[0], "abajo": niveles[1], "fecha": "",
+                                 "fase": "espera", "bajo_avisado": precio < niveles[1]}
+    sig = leer_indicadores(est)["senal"]
+    lineas = ["Listo, guardé tu plan de entrada:" if arg else "Tu plan de entrada:",
+              f"- Si un día cierra arriba de {fmt(e['arriba'])}: te aviso, y te digo si la señal "
+              "también dice COMPRAR. Si no, sigues esperando.",
+              f"- Si el precio baja de {fmt(e['abajo'])}: te aviso para que sigas esperando.", ""]
+    if precio is None or sig is None:
+        lineas.append("Ahora mismo no pude revisar cómo va; lo hago en la siguiente revisión.")
+    else:
+        fase, motivo = fase_entrada(e, est, sig, precio)
+        if arg:  # lo de hoy ya se contesta aquí: no repetirlo como aviso
+            e["fecha"], e["fase"] = sig["fecha"], fase
+        if fase == "espera":
+            lineas += [f"Cómo va hoy: ESPERAR. Precio {fmt(precio)}; el último día cerró en "
+                       f"{fmt(sig['cierre'])} y la señal dice {NOMBRE_SENAL[sig['senal']]}."]
+            if precio < e["abajo"]:
+                lineas.append("El precio ya está abajo de tu nivel bajo.")
+        else:
+            lineas.append(texto_fase(perfil, est, sig, precio, fase, motivo))
+    if arg:
+        guardar_perfiles(est, perfiles)
+    lineas += ["", "El día cierra a las 6 pm hora de México. Solo aviso: no compro ni vendo por ti.",
+               "Para cambiarlo, manda /entrada con otros dos precios. Para quitarlo: /entrada borrar"]
+    return "\n".join(lineas)
+
+
 # ---------------------------------------------------------------- comandos de Telegram
 COMANDOS = [
     ("precio", "Precio actual y cambio en 1 h y 24 h"),
@@ -1552,6 +1727,7 @@ COMANDOS = [
     ("estado", "Resumen completo con indicadores y qué considerar"),
     ("presupuesto", "Cuánto tienes para invertir: ajusta las señales a tu dinero"),
     ("riesgo", "Cuánto de tu presupuesto arriesgar por operación (1% normal)"),
+    ("entrada", "Tus dos precios para decidir cuándo entrar"),
     ("ayuda", "Lista de comandos"),
 ]
 SINONIMOS = {
@@ -1562,6 +1738,7 @@ SINONIMOS = {
     "presupuesto": "presupuesto", "dinero": "presupuesto", "capital": "presupuesto",
     "invertir": "presupuesto", "monto": "presupuesto",
     "riesgo": "riesgo",
+    "entrada": "entrada", "entrar": "entrada", "plan": "entrada",
     "ayuda": "ayuda", "help": "ayuda", "start": "ayuda", "comandos": "ayuda",
 }
 
@@ -1637,7 +1814,7 @@ def texto_ayuda():
 
 RESPUESTAS = {"precio": lambda est: texto_precio(), "senal": texto_senal, "estado": texto_estado,
               "ayuda": lambda est: texto_ayuda()}
-PERSONALES = {"presupuesto": atender_presupuesto, "riesgo": atender_riesgo}
+PERSONALES = {"presupuesto": atender_presupuesto, "riesgo": atender_riesgo, "entrada": atender_entrada}
 
 
 def registrar_comandos(est):
@@ -1674,6 +1851,9 @@ def atender_comandos(est, espera=0):
             continue
         texto = msg.get("text") or ""
         cmd = interpretar_comando(texto)
+        dos = leer_dos_precios(texto) if cmd is None else None
+        if dos and dos[1] >= 1000:
+            cmd, texto = "entrada", "/entrada " + texto  # mandó solo los dos precios
         if cmd is None and texto and leer_monto(texto) is not None:
             cmd, texto = "presupuesto", "/presupuesto " + texto  # contestó la pregunta con un número
         if cmd is None and texto:
