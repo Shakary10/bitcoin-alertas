@@ -65,6 +65,7 @@ Escríbele al bot en Telegram (también aparecen en el botón de menú **/**):
 | `/presupuesto` | Cuánto tienes para invertir, en dólares (`/presupuesto 2000`). Ver abajo |
 | `/riesgo` | Qué % de tu presupuesto arriesgar por operación (`/riesgo 2`) |
 | `/entrada` | Tus dos precios para decidir cuándo entrar (`/entrada 51600 47600`). Ver abajo |
+| `/rebote` | Avisos de rebotes cortos: monto (`/rebote 300`), comisión (`/rebote comision 0.1`), `si` / `no`. Ver abajo |
 | `/ayuda` | La lista de comandos |
 
 También entiende las palabras sin diagonal (`precio`, `estado`, `resumen`).
@@ -138,6 +139,26 @@ no se cumple. `/entrada` solo muestra cómo va; `/entrada borrar` lo quita. Cada
 quien tiene su propio plan, guardado igual que el presupuesto. El bot solo avisa:
 no compra ni vende.
 
+### Rebotes cortos: compras chicas después de una caída
+Aparte de la señal de tendencia, el bot avisa de rebotes cortos (horas a días):
+
+- **Cuándo**: Bitcoin cayó 8 % o más en 3 días, el RSI de 1 hora llegó a 30 o menos y
+  después una vela de 1 hora cierra arriba del máximo de las 8 horas anteriores. No
+  compra mientras cae.
+- **Qué dice**: cuánto meter, precio de compra, de venta (1.5 veces la distancia al
+  stop), stop (debajo del mínimo) y cuánto ganas o pierdes ya con comisiones. Luego
+  avisa cuándo salir: venta, stop, o 7 días sin tocar ninguno.
+- **Cuánto**: hasta `REBOTE_PARTE_PCT` % (15) del presupuesto, o lo que pongas con
+  `/rebote 300`, sin pasar nunca de tu `/riesgo` si toca el stop.
+- **Comisión**: cuenta `REBOTE_COMISION_PCT` % (0.5) al comprar y otra vez al vender.
+  Pon la tuya con `/rebote comision 0.1`. Si con tu comisión la ganancia posible es
+  menor que la pérdida posible, no avisa.
+- Al dueño le llega de inicio; un amigo lo enciende con `/rebote si`.
+
+Prueba con velas de 1 hora de Binance, 2022 a 2026: 68 rebotes, 29 con ganancia. En
+promedio, +0.06 % por operación con comisión de 0.1 %, y -0.74 % con 0.5 % siguiéndolos
+todos. **No hay ventaja demostrada**: es para probar con poco dinero.
+
 ### Cambiar los ajustes sin tocar el código
 En **Settings → Secrets and variables → Actions → Variables** crea las que
 quieras cambiar (por ejemplo `NIVELES_PCT` = `5`). La siguiente corrida
@@ -159,6 +180,8 @@ estás en otro lugar (por ejemplo `America/Bogota`, `Europe/Madrid`).
 | MACD_1H_ALERTAS | 0 | 1 = también alertar cruces de MACD en 1 hora |
 | RIESGO_PCT | 1 | % del presupuesto que se arriesga por operación (si la persona no eligió otro con /riesgo) |
 | POSICION_MAX_PCT | 50 | Máximo % del presupuesto en una sola compra |
+| REBOTE_PARTE_PCT | 15 | Máximo % del presupuesto en cada rebote corto |
+| REBOTE_COMISION_PCT | 0.5 | Comisión en %, al comprar y otra vez al vender |
 | RESUMEN_HORA | 8 | Hora local del resumen diario (-1 lo apaga) |
 | ZONA_HORARIA | UTC (America/Mexico_City en GitHub) | Zona para el resumen diario |
 | ESCUCHAR_SEG | 210 (en GitHub) | Segundos que cada corrida se queda contestando comandos (0 = solo al arrancar) |
