@@ -51,6 +51,9 @@ jobs:
       # si la persona no eligió otro con /riesgo, y tope de cada compra en % del presupuesto.
       RIESGO_PCT: ${{ vars.RIESGO_PCT }}
       POSICION_MAX_PCT: ${{ vars.POSICION_MAX_PCT }}
+      # Rebotes cortos (/rebote): % del presupuesto por rebote y comisión por lado.
+      REBOTE_PARTE_PCT: ${{ vars.REBOTE_PARTE_PCT }}
+      REBOTE_COMISION_PCT: ${{ vars.REBOTE_COMISION_PCT }}
       RESUMEN_HORA: ${{ vars.RESUMEN_HORA }}
       ZONA_HORARIA: ${{ vars.ZONA_HORARIA || 'America/Mexico_City' }}
       # Después de revisar, se queda escuchando comandos (/precio, /estado)

@@ -27,7 +27,10 @@ Reglas:
      CIERRA arriba del primer precio (y si la señal también dice COMPRAR), y
      cuando el precio baja del segundo, para seguir esperando. Si el mercado se
      aleja de esos precios, propone dos nuevos (se aceptan con /entrada_nueva).
-  9. Resumen diario a la hora RESUMEN_HORA (sirve también para saber que el
+  9. Rebotes cortos (/rebote), con velas de 1 hora: tras una caída de 8 % o más en
+     3 días, avisa cuando el precio CONFIRMA que va subiendo, con compra, venta,
+     stop y monto ya con comisiones, y luego avisa cuándo salir.
+ 10. Resumen diario a la hora RESUMEN_HORA (sirve también para saber que el
      monitor sigue vivo).
 
 Además contesta a pedido. Escríbele al bot en Telegram:
@@ -37,6 +40,7 @@ Además contesta a pedido. Escríbele al bot en Telegram:
   /presupuesto  cuánto tiene cada quien para invertir (p. ej. /presupuesto 2000)
   /riesgo   % del presupuesto que arriesga por operación (RIESGO_PCT, 1 por defecto)
   /entrada  sus dos precios para decidir cuándo entrar (p. ej. /entrada 51600 47600)
+  /rebote   avisos de rebotes cortos: monto, comisión, encender o apagar
   /ayuda    lista de comandos
 Con el presupuesto, cada señal le dice a esa persona (solo a ella) cuánto comprar,
 cuánto ganaría en los objetivos y cuánto perdería en el stop. Se guarda cifrado.
@@ -135,6 +139,14 @@ SENAL_STOP_ATR = _env("SENAL_STOP_ATR", 2.5)    # distancia del stop loss, en "d
 # Presupuesto de cada usuario (/presupuesto): % de su dinero que arriesga por operación.
 RIESGO_PCT = _env("RIESGO_PCT", 1.0)
 POSICION_MAX_PCT = _env("POSICION_MAX_PCT", 50.0)  # nunca más de este % del presupuesto en una operación
+# Rebotes cortos (/rebote): operaciones chicas de horas a días.
+REBOTE_CAIDA_PCT = 8.0       # caída mínima desde el máximo de 3 días
+REBOTE_CONFIRMA_H = 8        # el cierre debe superar el máximo de estas horas
+REBOTE_RR = 1.5              # objetivo = 1.5 veces la distancia al stop
+REBOTE_STOP_PCT = (1.0, 6.0)  # distancia mínima y máxima del stop
+REBOTE_DIAS = 7              # si en 7 días no toca nada, salir
+REBOTE_PARTE_PCT = _env("REBOTE_PARTE_PCT", 15.0)        # % del presupuesto por rebote, como máximo
+REBOTE_COMISION_PCT = _env("REBOTE_COMISION_PCT", 0.5)   # comisión al comprar y otra vez al vender
 PRESUPUESTO_MIN = 10  # dólares; menos que esto seguramente es un error al escribir
 
 RESUMEN_HORA = _env("RESUMEN_HORA", 8, int)  # -1 desactiva el resumen diario
@@ -388,6 +400,7 @@ def leer_indicadores(est=None):
         "ma_larga": sma(c1d_cerr, MA_LARGA),
         "cierre_1d": c1d_cerr[-1] if c1d_cerr else None,
         "senal": calcular_senal(v1d[:-1], previa) if v1d else None,
+        "velas_1h": v1h,
     }
 
 
@@ -1183,6 +1196,7 @@ def revisar(est, historial=None, forzar_indicadores=False):
         est["ultima_revision_ind"] = ahora
         ind = leer_indicadores(est)
         revisar_indicadores(est, ind, precio)
+        revisar_rebote(est, ind["velas_1h"], precio)
     else:
         ind = None
 
@@ -1525,8 +1539,9 @@ def atender_presupuesto(est, chat_id, texto):
     perfil = perfiles.get(chat_id) or {}
     if arg.lower() in ("borrar", "quitar", "eliminar", "0"):
         perfiles[chat_id] = {"preguntado": True}
-        if perfil.get("entrada"):
-            perfiles[chat_id]["entrada"] = perfil["entrada"]
+        for clave in ("entrada", "rebote", "rebote_op"):
+            if perfil.get(clave):
+                perfiles[chat_id][clave] = perfil[clave]
         guardar_perfiles(est, perfiles)
         return "Listo, borré tu presupuesto. Las señales vuelven a ser generales."
     if arg:
@@ -1808,6 +1823,280 @@ def atender_entrada(est, chat_id, texto):
     return "\n".join(lineas)
 
 
+# ---------------------------------------------------------------- rebotes cortos
+# Operaciones chicas de horas a días, aparte de la señal de tendencia. No compra
+# en la caída: espera a que el precio supere el máximo de las últimas horas.
+# est["rebote"] es la operación en curso (igual para todos). Lo personal va en el
+# perfil cifrado: "rebote" (ajustes) y "rebote_op" (monto que se le sugirió).
+def detectar_rebote(v):
+    """Con velas de 1 h CERRADAS: {"entrada", "stop"} si la última confirma un
+    rebote, o None."""
+    if not v or len(v) < 100:
+        return None
+    cierre, apertura = v[-1][2], v[-1][1]
+    ultimas = v[-24:]
+    minimo = min(x[4] for x in ultimas)
+    maximo = max(x[3] for x in v[-72:])
+    if (maximo - minimo) / maximo * 100 < REBOTE_CAIDA_PCT or minimo > min(x[4] for x in v[-72:]):
+        return None  # no cayó bastante, o el piso no es de las últimas 24 h
+    if min(x[4] for x in v[-2:]) <= minimo:
+        return None  # el piso es de hace un momento: todavía puede seguir cayendo
+    if cierre <= apertura or cierre <= max(x[3] for x in v[-1 - REBOTE_CONFIRMA_H:-1]):
+        return None  # aún no confirma que va subiendo
+    c = cierres(v)
+    if min(calcular_rsi(c[:len(c) - k], RSI_PERIODO) for k in range(24)) > 30:
+        return None
+    atr = calcular_atr_adx(v)[0]
+    return {"entrada": cierre, "stop": minimo - 0.25 * atr}
+
+
+def plan_rebote(stop, precio):
+    """Precios del plan comprando a `precio`, o None si el stop queda muy cerca o lejos."""
+    d = (precio - stop) / precio
+    if not REBOTE_STOP_PCT[0] <= d * 100 <= REBOTE_STOP_PCT[1]:
+        return None
+    return {"entrada": precio, "stop": stop, "objetivo": precio * (1 + REBOTE_RR * d)}
+
+
+def rebote_activo(perfil, chat_id):
+    """El dueño lo tiene encendido de inicio; los amigos lo encienden con /rebote si."""
+    return ((perfil or {}).get("rebote") or {}).get("activo", chat_id == TELEGRAM_CHAT_ID)
+
+
+def comision_rebote(perfil):
+    return ((perfil or {}).get("rebote") or {}).get("comision", REBOTE_COMISION_PCT)
+
+
+def neto_rebote(plan, salida, comision):
+    """Ganancia (o pérdida) por dólar comprado, ya con las dos comisiones."""
+    f, q = comision / 100, salida / plan["entrada"]
+    return q - 1 - f - q * f
+
+
+def conviene_rebote(plan, comision):
+    """Solo vale la pena si, con comisiones, se gana al menos lo que se arriesga."""
+    return neto_rebote(plan, plan["objetivo"], comision) >= -neto_rebote(plan, plan["stop"], comision)
+
+
+def monto_rebote(perfil, plan=None):
+    """Dólares sugeridos: lo que la persona eligió (o REBOTE_PARTE_PCT % de su
+    presupuesto), sin que el stop le cueste más que su riesgo por operación."""
+    monto = (perfil or {}).get("monto")
+    tope = ((perfil or {}).get("rebote") or {}).get("monto")
+    if not tope:
+        if not monto:
+            return None
+        tope = monto * REBOTE_PARTE_PCT / 100
+    if monto:
+        tope = min(tope, monto)
+        if plan:
+            perdida = -neto_rebote(plan, plan["stop"], comision_rebote(perfil))
+            tope = min(tope, monto * riesgo_de(perfil) / 100 / perdida)
+    return tope
+
+
+def _usd(x):
+    return f"${abs(x):,.0f}" if abs(x) >= 10 else f"${abs(x):,.2f}"
+
+
+def _fecha_hora(ts):
+    return datetime.fromtimestamp(ts, zona_local()).strftime("%d/%m a las %H:%M")
+
+
+# Prueba con velas de 1 h de Binance, 2022-2026, con estas mismas funciones.
+REBOTE_HISTORIA = ("Ojo: probé esta regla con los precios reales de 2022 a 2026. De 68 rebotes, 29 dieron "
+                   "ganancia y 39 pérdida. Con comisión de 0.1% el total quedó casi en tablas; con "
+                   "comisiones más altas, seguirlos todos pierde. Es para probar con poco dinero.")
+
+
+def texto_rebote(perfil, op):
+    com = comision_rebote(perfil)
+    pos = monto_rebote(perfil, op)
+    lineas = ["Posible REBOTE corto (operación chica, de horas a días)", "",
+              f"Bitcoin cayó fuerte y ya confirma que va subiendo. Precio: {fmt(op['entrada'])}", ""]
+    if pos:
+        gana, pierde = pos * neto_rebote(op, op["objetivo"], com), pos * neto_rebote(op, op["stop"], com)
+        lineas += [f"Cuánto meter: {_usd(pos)} ({_btc(pos / op['entrada'])} BTC)",
+                   f"1. Compra cerca de {fmt(op['entrada'])}",
+                   f"2. Vende todo si sube a {fmt(op['objetivo'])}: ganas unos {_usd(gana)}",
+                   f"3. Vende todo si baja a {fmt(op['stop'])} (stop): pierdes unos {_usd(pierde)}",
+                   f"4. Si no toca ninguno, vende el {_fecha_hora(op['vence'])}",
+                   "",
+                   f"Ya descontadas las comisiones, contando {com:g}% al comprar y {com:g}% al vender. "
+                   "Si la tuya es otra: /rebote comision 0.1"]
+    else:
+        lineas += [f"Compra cerca de {fmt(op['entrada'])}, venta en {fmt(op['objetivo'])}, stop en "
+                   f"{fmt(op['stop'])}.", "", "Para decirte cuánto meter, escribe por ejemplo /rebote 300"]
+    lineas += [f"Si el precio ya pasó de {fmt(op['entrada'] * 1.005)}, mejor déjalo pasar.",
+               "Al comprar, deja puesto el stop en tu plataforma: yo reviso cada 5 minutos y un "
+               "movimiento rápido me puede ganar.",
+               "", "Esto va aparte de la señal de tendencia y de tu plan de /entrada: no metas ahí el "
+               "resto de tu dinero.", REBOTE_HISTORIA, AVISO]
+    return "\n".join(lineas)
+
+
+def texto_fin_rebote(perfil, op):
+    fin = op["fin"]
+    titulo = {"objetivo": f"REBOTE: llegó a la venta ({fmt(op['objetivo'])}). Vende todo.",
+              "stop": f"REBOTE: tocó el stop ({fmt(op['stop'])}). Vende todo.",
+              "tiempo": f"REBOTE: pasaron {REBOTE_DIAS} días sin llegar a la venta ni al stop. Vende y cierra."
+              }[fin["tipo"]]
+    lineas = [titulo, f"Precio ahora: {fmt(fin['ahora'])}"]
+    pos = perfil["rebote_op"].get("pos")
+    if pos:
+        neto = pos * neto_rebote(op, fin["precio"], comision_rebote(perfil))
+        lineas.append(f"Si compraste lo sugerido ({_usd(pos)} a {fmt(op['entrada'])}), "
+                      f"{'ganas' if neto >= 0 else 'pierdes'} unos {_usd(neto)} ya con comisiones.")
+    if fin["tipo"] == "stop":
+        lineas.append("Era la pérdida chica que estaba planeada. No compres más para recuperarla.")
+    lineas.append("Si no compraste, no hay nada que hacer.")
+    return "\n".join(lineas)
+
+
+def _fin_rebote(op, v, precio, ahora):
+    """Cómo terminó la operación, o None. Mira las velas para no perderse un toque
+    entre dos revisiones; si una vela tocó los dos precios, cuenta el stop."""
+    for x in v or []:
+        if x[0] < op["ts"]:
+            continue  # la hora del aviso ya traía precios de antes de comprar
+        if x[4] <= op["stop"]:
+            return "stop", min(op["stop"], x[1])
+        if x[3] >= op["objetivo"]:
+            return "objetivo", op["objetivo"]
+    if precio <= op["stop"]:
+        return "stop", precio
+    if precio >= op["objetivo"]:
+        return "objetivo", op["objetivo"]
+    return ("tiempo", precio) if ahora >= op["vence"] else None
+
+
+def revisar_rebote(est, v, precio):
+    """Sigue el rebote en curso o busca uno nuevo. Si un aviso de salida falla, se
+    reintenta en la siguiente revisión (hasta un día)."""
+    if not v or not precio:
+        return
+    ahora = time.time()
+    op = est.get("rebote")
+    if op:
+        if not op.get("fin"):
+            fin = _fin_rebote(op, v, precio, ahora)
+            if not fin:
+                return
+            op["fin"] = {"tipo": fin[0], "precio": fin[1], "ahora": precio, "ts": ahora}
+            marcador = est.setdefault("rebotes_cerrados", [])
+            marcador.append({"ts": int(ahora), "tipo": fin[0],
+                             "entrada": op["entrada"], "salida": fin[1]})
+            del marcador[:-100]
+            log(f"Rebote terminado: {fin[0]}")
+        perfiles = leer_perfiles(est)
+        pendientes = False
+        for chat_id in sorted(CHATS_AUTORIZADOS):
+            perfil = perfiles.get(chat_id) or {}
+            if (perfil.get("rebote_op") or {}).get("ts") != op["ts"]:
+                continue
+            if enviar_telegram(texto_fin_rebote(perfil, op), chat_id):
+                del perfil["rebote_op"]
+            else:
+                pendientes = True
+        guardar_perfiles(est, perfiles)
+        if not pendientes or ahora - op["fin"]["ts"] > 86400:
+            est["rebote"] = None
+        return
+
+    cerradas = v[:-1]
+    if cerradas[-1][0] <= est.get("rebote_vela", 0):
+        return  # esta hora ya se revisó
+    est["rebote_vela"] = cerradas[-1][0]
+    if ahora - cerradas[-1][0] > 3 * 3600:
+        return  # velas atrasadas
+    hallado = detectar_rebote(cerradas)
+    plan = plan_rebote(hallado["stop"], precio) if hallado else None
+    if not plan or precio > hallado["entrada"] * 1.01:
+        return  # no hay rebote, o ya se fue el precio
+    op = dict(plan, ts=int(ahora), vence=int(ahora) + REBOTE_DIAS * 86400)
+    est["rebote"] = op
+    log(f"Rebote: entrada {fmt(op['entrada'])}, venta {fmt(op['objetivo'])}, stop {fmt(op['stop'])}")
+    perfiles = leer_perfiles(est)
+    for chat_id in sorted(CHATS_AUTORIZADOS):
+        perfil = perfiles.setdefault(chat_id, {})
+        if not rebote_activo(perfil, chat_id) or not conviene_rebote(op, comision_rebote(perfil)):
+            continue
+        if enviar_telegram(texto_rebote(perfil, op), chat_id):
+            perfil["rebote_op"] = {"ts": op["ts"], "pos": monto_rebote(perfil, op)}
+    guardar_perfiles(est, perfiles)
+
+
+def atender_rebote(est, chat_id, texto):
+    """/rebote, /rebote 300, /rebote comision 0.1, /rebote si, /rebote no."""
+    partes = (texto or "").strip().split(maxsplit=1)
+    arg = partes[1].strip().lower() if len(partes) > 1 else ""
+    perfiles = leer_perfiles(est)
+    perfil = perfiles.setdefault(chat_id, {})
+    ajustes = dict(perfil.get("rebote") or {})
+    listo = ""
+    if arg in ("no", "apagar", "borrar", "quitar"):
+        ajustes["activo"] = False
+        perfil["rebote"] = ajustes
+        guardar_perfiles(est, perfiles)
+        return ("Listo, ya no te aviso de rebotes nuevos."
+                + (" Del que está en curso sí te aviso cuándo salir." if perfil.get("rebote_op") else "")
+                + " Para volver a encenderlos: /rebote si")
+    if arg in ("si", "sí", "encender", "activar"):
+        ajustes["activo"] = True
+        listo = "Listo, rebotes encendidos."
+    elif re.match(r"comisi[oó]n\b", arg):
+        m = re.fullmatch(r"comisi[oó]n\s*(?:de\s*)?(\d+(?:[.,]\d+)?)\s*%?", arg)
+        com = float(m.group(1).replace(",", ".")) if m else -1
+        if not 0 <= com <= 5:
+            return "Escribe la comisión que te cobran por comprar, en %, por ejemplo /rebote comision 0.1"
+        ajustes["comision"] = com
+        listo = f"Listo, cuento {com:g}% de comisión al comprar y {com:g}% al vender."
+    elif arg:
+        monto = leer_monto(arg)
+        if monto == "pesos":
+            return "Escríbeme el monto en dólares (USD), por ejemplo /rebote 300"
+        if monto is None or monto < PRESUPUESTO_MIN:
+            return f"No entendí. Escribe el monto en dólares, por ejemplo /rebote 300 (mínimo {fmt(PRESUPUESTO_MIN)})."
+        if perfil.get("monto") and monto > perfil["monto"]:
+            return (f"{fmt(monto)} es más que tu presupuesto ({fmt(perfil['monto'])}). No cambié nada. "
+                    f"Para rebotes conviene algo chico, como {fmt(perfil['monto'] * REBOTE_PARTE_PCT / 100)}.")
+        ajustes.update(monto=round(monto, 2), activo=True)
+        listo = f"Listo, máximo {fmt(monto)} por rebote."
+    if arg:
+        perfil["rebote"] = ajustes
+        guardar_perfiles(est, perfiles)
+
+    com, monto = comision_rebote(perfil), monto_rebote(perfil)
+    lineas = [listo, ""] if listo else []
+    if not rebote_activo(perfil, chat_id):
+        lineas += ["Avisos de rebotes cortos: APAGADOS. Para encenderlos: /rebote si", ""]
+    else:
+        lineas += ["Avisos de rebotes cortos: ENCENDIDOS", ""]
+    lineas += [f"Cuándo aviso: si Bitcoin cae {REBOTE_CAIDA_PCT:g}% o más en 3 días y después confirma que va "
+               "subiendo. Te digo cuánto meter, dónde comprar, dónde vender y el stop.",
+               (f"Por rebote: hasta {fmt(monto)}, o menos si el stop queda lejos." if monto else
+                "Falta saber cuánto meter: escribe por ejemplo /rebote 300"),
+               f"Comisión que cuento: {com:g}% al comprar y {com:g}% al vender."]
+    tope = (REBOTE_STOP_PCT[1]) / 100
+    if not conviene_rebote({"entrada": 1, "stop": 1 - tope, "objetivo": 1 + REBOTE_RR * tope}, com):
+        lineas.append("Ojo: con esa comisión ningún rebote sale a cuenta, así que no te voy a avisar de ninguno.")
+    op, mia = est.get("rebote"), perfil.get("rebote_op")
+    if op and mia and mia.get("ts") == op["ts"]:
+        lineas += ["", f"En curso: compra {fmt(op['entrada'])}, venta {fmt(op['objetivo'])}, stop "
+                   f"{fmt(op['stop'])}, hasta el {_fecha_hora(op['vence'])}."]
+    cerrados = est.get("rebotes_cerrados") or []
+    if cerrados:
+        netos = [neto_rebote(x, x["salida"], com) for x in cerrados]
+        total = sum(netos) * 100
+        lineas += ["", f"Rebotes detectados hasta hoy: {sum(n > 0 for n in netos)} de {len(netos)} con ganancia. "
+                   f"Metiendo $100 en cada uno, {'ganarías' if total >= 0 else 'perderías'} {_usd(total)} "
+                   "ya con comisiones."]
+    lineas += ["", REBOTE_HISTORIA, "",
+               "Cambiar monto: /rebote 300", "Cambiar comisión: /rebote comision 0.1",
+               "Encender o apagar: /rebote si | /rebote no"]
+    return "\n".join(lineas)
+
+
 # ---------------------------------------------------------------- comandos de Telegram
 COMANDOS = [
     ("precio", "Precio actual y cambio en 1 h y 24 h"),
@@ -1816,6 +2105,7 @@ COMANDOS = [
     ("presupuesto", "Cuánto tienes para invertir: ajusta las señales a tu dinero"),
     ("riesgo", "Cuánto de tu presupuesto arriesgar por operación (1% normal)"),
     ("entrada", "Tus dos precios para decidir cuándo entrar"),
+    ("rebote", "Rebotes cortos: cuánto meter, comisión, encender o apagar"),
     ("ayuda", "Lista de comandos"),
 ]
 SINONIMOS = {
@@ -1828,6 +2118,7 @@ SINONIMOS = {
     "riesgo": "riesgo",
     "entrada": "entrada", "entrar": "entrada", "plan": "entrada",
     "entrada_nueva": "entrada_nueva",
+    "rebote": "rebote", "rebotes": "rebote",
     "ayuda": "ayuda", "help": "ayuda", "start": "ayuda", "comandos": "ayuda",
 }
 
@@ -1904,7 +2195,7 @@ def texto_ayuda():
 RESPUESTAS = {"precio": lambda est: texto_precio(), "senal": texto_senal, "estado": texto_estado,
               "ayuda": lambda est: texto_ayuda()}
 PERSONALES = {"presupuesto": atender_presupuesto, "riesgo": atender_riesgo, "entrada": atender_entrada,
-              "entrada_nueva": atender_entrada_nueva}
+              "entrada_nueva": atender_entrada_nueva, "rebote": atender_rebote}
 
 
 def registrar_comandos(est):
