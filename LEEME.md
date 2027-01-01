@@ -127,6 +127,11 @@ Para quien tiene su dinero afuera y espera el momento de entrar. Se manda
   vuelve a avisar cuando se cumplan las dos cosas.
 - **El más bajo**: cuando el precio baja de ahí, avisa que sigas esperando.
 - Si después de un cierre arriba el precio vuelve a cerrar abajo, también avisa.
+- **Si tus precios quedan viejos**, avisa y propone dos nuevos. Pasa cuando Bitcoin
+  lleva 3 días cerrando fuera de ellos y ya se alejó mucho (más de 4 veces lo que se
+  mueve en un día normal), o cuando tienen 30 días y el mercado ya es otro. Los nuevos
+  salen del máximo y el mínimo de los últimos 10 días. Nada cambia solo: para
+  aceptarlos hay que tocar `/entrada_nueva`. Si no, lo recuerda cada 14 días.
 
 Mientras falte el cierre, las señales de COMPRAR te recuerdan que tu plan todavía
 no se cumple. `/entrada` solo muestra cómo va; `/entrada borrar` lo quita. Cada
